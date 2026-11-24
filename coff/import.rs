@@ -132,6 +132,130 @@ fn split_name(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&bytes[..at], &bytes[at + 1..]))
 }
 
+/// One name to import, with the hint its library gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: Vec<u8>,
+    pub hint: u16,
+}
+
+/// A DLL and the names imported from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dll {
+    /// The name the loader will look for, as the library spelled it.
+    pub name: Vec<u8>,
+    pub entries: Vec<Entry>,
+}
+
+/// A field in a [`Plan`]'s bytes that holds an RVA of another place in the
+/// same block. The block's bytes are written before the block is placed, so
+/// these can only be patched once the placement is known.
+#[derive(Debug, Clone, Copy)]
+pub struct Fixup {
+    /// Where in the block the field begins.
+    pub at: usize,
+    /// Four for a directory field, eight for a lookup or address entry.
+    pub width: usize,
+    /// The offset in the block the field names.
+    pub target: usize,
+}
+
+/// The import structures of a link, ready to be appended to a section.
+#[derive(Debug)]
+pub struct Plan {
+    pub bytes: Vec<u8>,
+    pub fixups: Vec<Fixup>,
+    /// The size of the import directory table, which is the first part of
+    /// the block and what the image's data directory names.
+    pub directory_size: usize,
+    /// Where each imported name's slot in the import address table is. A
+    /// program that asks for `__imp_Sleep` is given the address of this
+    /// slot, and the loader writes the function's address into the slot.
+    pub slots: Vec<(Vec<u8>, usize)>,
+}
+
+/// An import directory entry, twenty bytes, and the same for the null that
+/// ends the table.
+const DESCRIPTOR_SIZE: usize = 20;
+
+/// A lookup or address table entry in a PE32+ image.
+const TABLE_ENTRY_SIZE: usize = 8;
+
+/// Builds the import structures in the order the format asks for: the
+/// directory table with a null entry to close it, then each DLL's import
+/// lookup table and import address table, then the DLL names, then the
+/// hint-and-name entries. Offsets are all within the block, so a caller may
+/// place the block anywhere in a section.
+///
+/// The lookup and address tables are written apart from each other even
+/// though their contents are the same until the loader binds the image: the
+/// loader overwrites the address table, and sharing one array would leave
+/// the lookup table overwritten too.
+pub fn plan(dlls: &[Dll]) -> Plan {
+    // Where everything goes, decided before any byte is written.
+    struct Placement {
+        descriptor: usize,
+        ilt: usize,
+        iat: usize,
+        name: usize,
+        entries: Vec<(usize, usize, usize)>, // lookup slot, address slot, hint/name
+    }
+    let mut at = (dlls.len() + 1) * DESCRIPTOR_SIZE;
+    let mut placements = Vec::new();
+    for dll in dlls {
+        let descriptor = placements.len() * DESCRIPTOR_SIZE;
+        let ilt = at;
+        at += TABLE_ENTRY_SIZE * (dll.entries.len() + 1);
+        let iat = at;
+        at += TABLE_ENTRY_SIZE * (dll.entries.len() + 1);
+        let name = at;
+        at += dll.name.len() + 1;
+        at += at & 1;
+        let mut entries = Vec::new();
+        for entry in &dll.entries {
+            let lookup = ilt + TABLE_ENTRY_SIZE * entries.len();
+            let address = iat + TABLE_ENTRY_SIZE * entries.len();
+            let hint_name = at;
+            // Two bytes of hint, the name, its terminator, and a pad byte so
+            // the next entry starts on an even boundary.
+            at += 2 + entry.name.len() + 1;
+            at += at & 1;
+            entries.push((lookup, address, hint_name));
+        }
+        placements.push(Placement { descriptor, ilt, iat, name, entries });
+    }
+
+    let mut bytes = vec![0u8; at];
+    let mut fixups = Vec::new();
+    let mut slots = Vec::new();
+    for (dll, place) in dlls.iter().zip(placements.iter()) {
+        let desc = place.descriptor;
+        // The directory entry: lookup table, no timestamp, no forwarder
+        // chain, the DLL's name, and the address table. The zeroes between
+        // are the timestamp and the forwarder chain.
+        fixups.push(Fixup { at: desc, width: 4, target: place.ilt });
+        fixups.push(Fixup { at: desc + 12, width: 4, target: place.name });
+        fixups.push(Fixup { at: desc + 16, width: 4, target: place.iat });
+
+        // The DLL's own name.
+        bytes[place.name..place.name + dll.name.len()].copy_from_slice(&dll.name);
+
+        for (entry, (lookup, address, hint_name)) in dll.entries.iter().zip(place.entries.iter()) {
+            // Both tables point at the same hint-and-name entry; the loader
+            // replaces the address table's contents at load time.
+            fixups.push(Fixup { at: *lookup, width: 8, target: *hint_name });
+            fixups.push(Fixup { at: *address, width: 8, target: *hint_name });
+            // The hint, then the name the DLL exports.
+            bytes[*hint_name..*hint_name + 2].copy_from_slice(&entry.hint.to_le_bytes());
+            let name_at = *hint_name + 2;
+            bytes[name_at..name_at + entry.name.len()].copy_from_slice(&entry.name);
+            slots.push((entry.name.clone(), *address));
+        }
+    }
+
+    Plan { bytes, fixups, directory_size: (dlls.len() + 1) * DESCRIPTOR_SIZE, slots }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +328,66 @@ mod tests {
         assert_eq!(import.name, b"");
         assert_eq!(import.hint, 42);
         assert_eq!(import.dll, b"KERNEL32.dll");
+    }
+
+    #[test]
+    fn a_plan_lays_the_tables_out_in_the_order_the_format_asks_for() {
+        let dlls = [Dll {
+            name: b"KERNEL32.dll".to_vec(),
+            entries: vec![Entry { name: b"Sleep".to_vec(), hint: 1480 }],
+        }];
+        let p = plan(&dlls);
+
+        // One descriptor plus a null one, then two lookup entries (Sleep and
+        // the null), two address entries, the DLL name, and the hint/name.
+        assert_eq!(p.directory_size, 40);
+        assert_eq!(p.fixups.len(), 5); // three in the descriptor, two tables
+        assert_eq!(p.slots.len(), 1);
+        assert_eq!(p.slots[0].0, b"Sleep");
+
+        // The directory entry points at both tables, and the tables are
+        // separate arrays: what the loader overwrites must not be what the
+        // image uses to describe the import.
+        let ilt = p.fixups.iter().find(|f| f.at == 0).unwrap().target;
+        let iat = p.fixups.iter().find(|f| f.at == 16).unwrap().target;
+        assert_eq!(iat, ilt + 16);
+        assert_eq!(p.slots[0].1, iat);
+
+        // A lookup entry's width is eight in a PE32+ image, four where the
+        // descriptor holds an RVA.
+        assert_eq!(p.fixups.iter().filter(|f| f.width == 8).count(), 2);
+        assert_eq!(p.fixups.iter().filter(|f| f.width == 4).count(), 3);
+
+        // The names are in the block, NUL terminated, and the hint precedes
+        // the name it belongs to.
+        let hint_name = p.fixups.iter().find(|f| f.width == 8).unwrap().target;
+        assert_eq!(&p.bytes[hint_name..hint_name + 2], &1480u16.to_le_bytes());
+        assert_eq!(&p.bytes[hint_name + 2..hint_name + 8], b"Sleep\0");
+        let name = p.fixups.iter().find(|f| f.at == 12).unwrap().target;
+        assert_eq!(&p.bytes[name..name + 13], b"KERNEL32.dll\0");
+
+        // The null entry that closes the directory table is all zeroes.
+        assert_eq!(&p.bytes[20..40], &[0; 20][..]);
+    }
+
+    #[test]
+    fn two_dlls_get_two_descriptors_and_their_own_tables() {
+        let dlls = [
+            Dll { name: b"A.dll".to_vec(), entries: vec![Entry { name: b"x".to_vec(), hint: 1 }] },
+            Dll {
+                name: b"B.dll".to_vec(),
+                entries: vec![
+                    Entry { name: b"y".to_vec(), hint: 2 },
+                    Entry { name: b"z".to_vec(), hint: 3 },
+                ],
+            },
+        ];
+        let p = plan(&dlls);
+        assert_eq!(p.directory_size, 3 * DESCRIPTOR_SIZE);
+        assert_eq!(p.slots.len(), 3);
+        // Every DLL's descriptor names its own tables.
+        let first_ilt = p.fixups.iter().find(|f| f.at == 0).unwrap().target;
+        let second_ilt = p.fixups.iter().find(|f| f.at == DESCRIPTOR_SIZE).unwrap().target;
+        assert!(second_ilt > first_ilt);
     }
 }

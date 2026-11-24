@@ -78,6 +78,9 @@ pub const IMAGE_REL_AMD64_SREL32: u16 = 0x000e;
 pub const IMAGE_REL_AMD64_PAIR: u16 = 0x000f;
 pub const IMAGE_REL_AMD64_SSPAN32: u16 = 0x0010;
 
+/// The data-directory entry that points at the import directory table.
+pub const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
+
 // The Subsystem field of an optional header.
 pub const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
 pub const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;

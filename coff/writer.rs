@@ -47,6 +47,15 @@ pub struct EntryRef {
     pub offset: u32,
 }
 
+/// Where a data directory points, in the same section-and-offset terms a
+/// caller has before the layout is fixed.
+#[derive(Debug, Clone, Copy)]
+pub struct DirectoryRef {
+    pub section: usize,
+    pub offset: u32,
+    pub size: u32,
+}
+
 /// The layout to write.
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -63,6 +72,8 @@ pub struct Options {
     pub image_base: u64,
     pub section_alignment: u32,
     pub file_alignment: u32,
+    /// The import directory table, when the image imports anything.
+    pub imports: Option<DirectoryRef>,
 }
 
 /// One section of the image. `build` assigns `rva` and `file_offset`, so a
@@ -123,6 +134,23 @@ pub fn place(options: &Options, sections: &mut [OutputSection]) -> Result<Layout
             options.entry.offset,
             sections[options.entry.section].contents.len()
         ));
+    }
+    if let Some(dir) = options.imports {
+        let Some(section) = sections.get(dir.section) else {
+            return Err(write_error!(
+                "the import directory names section {}, which the image does not have",
+                dir.section
+            ));
+        };
+        if dir.offset as usize + dir.size as usize > section.contents.len() {
+            return Err(write_error!(
+                "the import directory at offset {:#x} with {} bytes runs past the {} bytes of {}",
+                dir.offset,
+                dir.size,
+                section.contents.len(),
+                String::from_utf8_lossy(&section.name)
+            ));
+        }
     }
     for (name, align) in
         [("SectionAlignment", options.section_alignment), ("FileAlignment", options.file_alignment)]
@@ -211,6 +239,14 @@ pub fn write(options: &Options, layout: &Layout, sections: &[OutputSection]) -> 
     };
     file.write(&mut out[at + 4..]);
 
+    let mut directories = [DataDirectory::default(); IMAGE_NUMBEROF_DIRECTORY_ENTRIES];
+    if let Some(dir) = options.imports {
+        directories[IMAGE_DIRECTORY_ENTRY_IMPORT] = DataDirectory {
+            virtual_address: U32::new(sections[dir.section].rva + dir.offset),
+            size: U32::new(dir.size),
+        };
+    }
+
     let optional = OptionalHeader64 {
         magic: U16::new(0x20b), // PE32+
         major_linker_version: 14,
@@ -243,6 +279,7 @@ pub fn write(options: &Options, layout: &Layout, sections: &[OutputSection]) -> 
         size_of_heap_reserve: U64::new(1024 * 1024),
         size_of_heap_commit: U64::new(4096),
         number_of_rva_and_sizes: U32::new(IMAGE_NUMBEROF_DIRECTORY_ENTRIES as u32),
+        data_directories: directories,
         ..Default::default()
     };
     optional.write(&mut out[at + 24..]);
@@ -323,7 +360,39 @@ mod tests {
             image_base: DEFAULT_IMAGE_BASE,
             section_alignment: DEFAULT_SECTION_ALIGNMENT,
             file_alignment: DEFAULT_FILE_ALIGNMENT,
+            imports: None,
         }
+    }
+
+    #[test]
+    fn the_import_directory_points_where_the_caller_put_the_tables() {
+        let mut sections = vec![
+            text_section(),
+            OutputSection::new(
+                b".rdata".to_vec(),
+                IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            ),
+        ];
+        // The tables begin eight bytes into .rdata, as a caller that keeps
+        // the section's own data first would arrange.
+        sections[1].contents = vec![0; 48];
+        let mut opt = options();
+        opt.imports = Some(DirectoryRef { section: 1, offset: 8, size: 40 });
+
+        let layout = place(&opt, &mut sections).unwrap();
+        let out = write(&opt, &layout, &sections);
+        let lfanew = u32::from_le_bytes([out[0x3c], out[0x3d], out[0x3e], out[0x3f]]) as usize;
+        let optional = record_from_bytes::<OptionalHeader64>(&out[lfanew + 24..]);
+        let directory = optional.data_directories[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        assert_eq!(directory.virtual_address.get(), sections[1].rva + 8);
+        assert_eq!(directory.size.get(), 40);
+
+        // A directory that runs past its section is refused before any byte
+        // is written.
+        let mut bad = opt;
+        bad.imports = Some(DirectoryRef { section: 1, offset: 40, size: 40 });
+        let err = place(&bad, &mut sections).expect_err("an out-of-range import directory");
+        assert!(err.to_string().contains("runs past"), "{err}");
     }
 
     #[test]

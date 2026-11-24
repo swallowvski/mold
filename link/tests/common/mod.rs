@@ -234,7 +234,39 @@ pub struct Loaded {
     pub size_of_headers: u32,
     pub size_of_image: u32,
     pub entry_rva: u32,
-    pub sections: Vec<(Vec<u8>, u32, u32, u32)>,
+    /// name, RVA, file offset, characteristics, virtual size.
+    pub sections: Vec<(Vec<u8>, u32, u32, u32, u32)>,
+    /// The import data directory: where the import directory table is and
+    /// how long it is, both zero when the image imports nothing.
+    pub import_directory: (u32, u32),
+}
+
+impl Loaded {
+    /// The place in the file that holds an RVA, when a section covers it.
+    pub fn offset_of(&self, rva: u32) -> Option<usize> {
+        self.sections
+            .iter()
+            .find(|(_, section_rva, _, _, size)| {
+                *section_rva <= rva && rva < section_rva + max(*size, 1)
+            })
+            .map(|(_, section_rva, file_offset, _, _)| {
+                *file_offset as usize + (rva - section_rva) as usize
+            })
+    }
+
+    /// The bytes of a section, for scanning.
+    pub fn section_bytes<'a>(&self, bytes: &'a [u8], name: &[u8]) -> &'a [u8] {
+        let (_, _, file_offset, _, size) = self
+            .sections
+            .iter()
+            .find(|(section_name, ..)| section_name == name)
+            .unwrap_or_else(|| panic!("the image has no {}", String::from_utf8_lossy(name)));
+        &bytes[*file_offset as usize..*file_offset as usize + *size as usize]
+    }
+}
+
+fn max(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
 }
 
 pub fn load(path: &Path) -> (Loaded, Vec<u8>) {
@@ -253,6 +285,7 @@ pub fn load(path: &Path) -> (Loaded, Vec<u8>) {
             hdr.virtual_address.get(),
             hdr.pointer_to_raw_data.get(),
             hdr.characteristics.get(),
+            hdr.virtual_size.get(),
         ));
     }
     (
@@ -267,9 +300,45 @@ pub fn load(path: &Path) -> (Loaded, Vec<u8>) {
             size_of_image: optional.size_of_image.get(),
             entry_rva: optional.address_of_entry_point.get(),
             sections,
+            import_directory: (
+                optional.data_directories[mold_coff::coff::IMAGE_DIRECTORY_ENTRY_IMPORT]
+                    .virtual_address
+                    .get(),
+                optional.data_directories[mold_coff::coff::IMAGE_DIRECTORY_ENTRY_IMPORT].size.get(),
+            ),
         },
         bytes,
     )
+}
+
+/// The Windows SDK's import library for kernel32, found by the same rule a
+/// build system would use, or named by `MOLD_COFF_KERNEL32`. None when the
+/// SDK is not on this machine, which is when the import tests skip.
+pub fn kernel32_lib() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("MOLD_COFF_KERNEL32") {
+        let path = PathBuf::from(path);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    let roots = [
+        std::env::var("ProgramFiles(x86)").unwrap_or_default(),
+        std::env::var("ProgramFiles").unwrap_or_default(),
+    ];
+    for root in roots.iter().filter(|r| !r.is_empty()) {
+        let kits = Path::new(root).join("Windows Kits\\10\\Lib");
+        let Ok(entries) = fs::read_dir(&kits) else { continue };
+        let mut versions: Vec<PathBuf> =
+            entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
+        versions.sort();
+        for version in versions.iter().rev() {
+            let candidate = version.join("um\\x64\\kernel32.lib");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// Whether an image holds a byte pattern, which is how a test sees that a

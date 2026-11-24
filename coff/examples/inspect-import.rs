@@ -40,6 +40,39 @@ fn main() {
     // import library describes one import per member, and the `__imp_`
     // spelling a program links against is the linker's, not the member's,
     // so the plain name is what to look for.
+    // The members a link may take as objects, with the names they define and
+    // the names they still need: an SDK library keeps a few real objects
+    // beside its import stubs, and those are what a `.idata` section lives in.
+    for member in archive.objects() {
+        let label = String::from_utf8_lossy(&member.name).into_owned();
+        let object = match mold_coff::reader::parse(&label, member.data) {
+            Ok(object) => object,
+            Err(err) => {
+                println!("object {label}: refused: {err}");
+                continue;
+            }
+        };
+        let names: Vec<String> = object
+            .symbols
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}{}:{}",
+                    if mold_coff::reader::is_defined(s) { "=" } else { "U" },
+                    s.record.storage_class,
+                    String::from_utf8_lossy(s.name)
+                )
+            })
+            .collect();
+        let sections: Vec<String> = object
+            .sections
+            .iter()
+            .map(|s| format!("{}({})", String::from_utf8_lossy(s.name), s.relocations.len()))
+            .collect();
+        println!("object {label}: sections [{}]", sections.join(", "));
+        println!("  symbols [{}]", names.join(" "));
+    }
+
     let mut shown = 0;
     for member in &archive.members {
         let ascii: String = member

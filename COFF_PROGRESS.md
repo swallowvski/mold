@@ -5,7 +5,7 @@
 - リポジトリ: `C:/Users/taill/source/mold`（`git rev-parse --show-toplevel` の表示）
 - ブランチ: `main`
 - 基点コミット: `331ac663668dc0b1f4949403854613b9b1913025`（"Fix CI"）
-- ここまでのコミット（`git log --oneline 331ac66..`）: `c54e0f9f9` 段階1（1A〜1E と Windows 固有の修正）、`e53e55b6a` 段階0の計測系と `mold-link` の `--help`。**2A の差分（`coff/archive.rs` など）はまだ作業ツリーのみ**（コミットは依頼された回に行う）。
+- ここまでのコミット（`git log --oneline 331ac66..`）: `c54e0f9f9` 段階1（1A〜1E と Windows 固有の修正）、`e53e55b6a` 段階0の計測系と `mold-link` の `--help`、`d5339f3d1` 段階2の読み取り（2A アーカイブ、2B-i インポート）と `inspect-import` 例。
 - 作業開始時の `git status --short --untracked-files=all`: `?? AGENTS.md` のみ。既存の COFF 実装なし。
 - 変更前ワークスペースメンバー（`Cargo.toml`）: `["cli", "common", "elf", "macho", "arch/*", "tests"]`。`coff/` は未作成だった。
 - ソース規模（参考）: `common` 28ファイル/4572行、`elf` 80ファイル/37532行、`macho` 71ファイル/41900行、`cli` 3ファイル/167行、`tests` 4ファイル/1106行。
@@ -355,13 +355,48 @@ Import { Name: KERNEL32.dll, ImportLookupTableRVA: 0x2028, ImportAddressTableRVA
 
 テスト: `mold-coff` 28（archive 7 + import 5 + reader 8 + writer 3 + relocate 5）、`mold-link` 4 + 統合 5（archive 3 + stage1 2）— 全 pass、skip 無し。`cargo check --locked --workspace --all-targets`・`cargo clippy -p mold-coff -p mold-link --all-targets`・`cargo fmt --check`・`cargo build --release --locked -p mold -p mold-link`・`git diff --check` いずれも clean。
 
+### 2B-ii — インポートの書き出し（IAT・thunk・`ADDR32NB`）（状態: 完了）
+
+新規: `tests/coff/fixtures/imports/{plain.s,pointer.s,table.s}`、`link/tests/import.rs`（統合テスト3件）。変更: `coff/import.rs`（`Dll`/`Entry`/`Plan`/`plan()`）、`coff/writer.rs`（`DirectoryRef` と `Options.imports`、place 時の範囲検査）、`coff/relocate.rs`（`ADDR32NB` と `is_relative`）、`coff/reader.rs`（長い名前の解決）、`link/main.rs`（インポート充足、thunk、定義表、後置きのパッチ）、`link/tests/common/mod.rs`（`Loaded` に import directory と `offset_of`/`section_bytes`、`kernel32_lib()` 検索、`work()` がフィクスチャ目録を名前順に）。
+
+実装の形:
+- `select_members` が、メンバでは埋まらない名前をインポートで満たす。DLL 名（小文字化）と名前の順で `BTreeMap` に集約するので、**採用と出力順がハッシュ順に依存しない**（AGENTS.md 4）。`/ENTRY` も同じ経路で満たせる。
+- `coff::import::plan` が `.rdata` に追記するバイト列を組み立てる: import directory（DLL ごと 20 バイト + null）、DLL ごとに ILT（8 バイト × 数 + null）と IAT（同じ構成、**別配列**：ローダが上書きする方を共有しない）、DLL 名、hint/name エントリ。ブロック内の相対オフセットだけで表し、`Fixup { at, width, target }` で後から RVA を書く。
+- plain 名前（`Sleep`）が**相対参照**（`REL32*`）で要求された時は thunk を `.text` に書く（`ff 25 disp32`、`jmp qword ptr [rip + disp]`、次の命令位置からの変位）。`__imp_` 綴りでは不要なので書かない（誰も頼っていないコードを画像に入れない）。
+- 定義: `__imp_Sleep` → IAT のスロット、`Sleep` → thunk。名前はこちらが合成するので `import_defs: HashMap<Vec<u8>, Definition>` として分け、`definition_of` がオブジェクト定義の後に参照する。
+- `ADDR32NB` は「対象の RVA（イメージベースを含まない）＋フィールドに残っていた加数」。`/FIXED:NO` のベース再配置が揃えば、そのフィールドに対して正しく動く形になっている。
+
+テストが捕まえた**2つの実バグ**（実インポートに触ったことで出た）:
+1. **長いシンボル名の読み間違い**（`coff/reader.rs`）。COFF の長い名前は `Name[0..4]=0` と `Name[4..8]=文字列表オフセット`（バイナリ）だが、実装は「8バイト全部が 0」のときだけ長名と見なし、しかもオフセットを **`Value` フィールド**から読んでいた。結果 `__imp_Sleep`（11文字）は**空名**になり、その空名が `.idata` を持つメンバを誤って引き寄せて `undefined symbol: .idata$4` が出ていた。1A〜1E の名前は全て 8 文字以内だったので通っていた。修正 + 回帰テスト（`longname.s`、42文字の名前、範囲外オフセットの拒否）。
+2. **`ADDR32NB` 適用でループが終わっていた**（`coff/relocate.rs`）。`return apply_addr32nb(...)` と書いていたため、最初の `ADDR32NB` の**後にある全再配置が未適用**だった（`table.s` の 2 つ目の RVA フィールドが 0 のまま）。`apply_addr32nb(...)?; continue;` に修正し、`an_addr32nb_does_not_stop_the_relocations_after_it` で固定。
+3. （テスト側のバグ）lld 画像の RVA を**自画像のセクション表**で解決していた（`loaded.offset_of` → `reference_loaded.offset_of`）。
+
+検証（実 SDK の `kernel32.lib`、`MOLD_COFF_KERNEL32` で差し替え可、無ければ skip）:
+| 入力 | 要求の形 | mold-link | 実行 | lld-link |
+| --- | --- | --- | --- | --- |
+| `plain.s` | `call Sleep`（plain、相対） | exit 0、thunk 付き | **42** | 42 |
+| `pointer.s` | `call *__imp_Sleep(%rip)` | exit 0、thunk 無し | **42** | 42 |
+| `table.s` | `.rva Sleep` / `.rva __imp_Sleep`（`ADDR32NB`） | exit 0 | **42** | 42 |
+- `llvm-readobj --coff-imports` の報告は mold と lld で**一致**（1 DLL 1 名: ILT 0x2028 / IAT 0x2038 / `Sleep (1480)`。2 名: ILT 0x2028 / IAT 0x2040 / `GetCurrentProcessId (578)`, `Sleep (1480)`、名前順も一致）。
+- thunk の検証: `ff 25` を `.text` で探し、`thunk_rva + 6 + disp == IAT の RVA` を確認。`pointer` 側は `ff 25` が**存在しない**ことを確認。
+- `table` の `ADDR32NB` フィールド: 1 つ目 = thunk の RVA、2 つ目 = IAT スロットの RVA（= directory の address）であることを画像から読み出して確認。
+- 2A までの挙動変更: インポートを要求すると**リンクは成功**し、import directory に DLL 名を記録する（実行時にローダが失敗するのは lld と同じ挙動）。`link/tests/archive.rs` の該当テストは新しい期待値に更新した。
+- テスト総数: `mold-coff` **34**（reader 9 / archive 7 / import 7 / writer 4 / relocate 7）、`mold-link` 4 + 統合 **8**（stage1 2 / archive 3 / import 3）、`mold-common` 22、`mold-elf` 13、`mold-macho` 13 — 全 pass、skip 無し（`MOLD_COFF_KERNEL32` 未指定時は import テストだけ skip する設計）。
+- `cargo check --locked --workspace --all-targets`・`cargo clippy -p mold-coff -p mold-link --all-targets`（新規警告ゼロ）・`cargo fmt --check`・`cargo build --release -p mold -p mold-link`（`mold-link.exe` 613,376 B）・`git diff --check` clean。
+
+```powershell
+cargo test --locked -p mold-coff -p mold-link
+cargo run -p mold-coff --example inspect-import -- 'C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\um\x64\kernel32.lib' Sleep
+```
+
 ## 未確認事項
 
 - mold 本体（`elf`/`macho`）の shell テストsuite は Windows で実行していない（bash と ELF ツールチェーンが必要。このセッションから WSL は `Wsl/E_ACCESSDENIED` で使えない）。ユニットテスト（13 + 13）は実行済み。
 - `mold-link` は `-OUT file`（空白区切り）に未対応（`:` 形式のみ）。段階3（Cargo 対応）で見直す。
 - 未解決・重複の診断は lld のような `>>> referenced by ...` 行を出さない（段階2で検討）。
 - `core.autocrlf = true` で `.gitattributes` が無い。新規ファイルは LF で作成済み、既存の `common/path.rs`・`common/tar.rs` の作業ツリーは CRLF。コミット時はインデックス側で LF に正規化される（`git diff --check` はクリーン）。
-- 段階2の残り。**インポートの書き出し（IAT）は未実装**（インポートメンバは読み、名前は `Sleep` と `__imp_Sleep` の両方で記憶し、必要時には DLL 名つきの診断を出す。配置はしない）。ordinal のみのインポート（名前の無いメンバ）は名前で要求できないので未対応。`.drectve` セクションと `/DEFAULTLIB` ディレクティブメンバは読まずに飛ばす。COMDAT 選択（`$` 付きセクション名と選択型）、弱外部シンボル、x64 アンワインド（`.pdata`/`.xdata`/`UNWIND_INFO`）、ベース再配置と ASLR（`/FIXED:NO`）も未実装。
+- 段階2の残り。**`/DEFAULTLIB` ディレクティブメンバと `.drectve` セクションは読まない**（CRT の既定ライブラリが自動で入らないため、段階0のコーパス（`malloc`/`free`）はまだリンクできない）。COMDAT 選択（`$` 付きセクション名と選択型、`/OPT:ICF`）、弱外部シンボル、x64 アンワインド（`.pdata`/`.xdata`/`UNWIND_INFO`）、ベース再配置と ASLR（`/FIXED:NO`）も未実装。
+- インポートで未確認のもの: **複数の DLL からのインポートは単体テストのみ**（実機 e2eは kernel32 の 1〜2 名前）。ordinal のみのインポートは名前で解決できないので未対応。delay load、`/EXPORT`、バインド済み IAT は対象外。`ADDR32NB` を書いた字段がベース再配置で正しく直るかは `/FIXED:NO` 実装までの未確認（今は固定ベースなので再配置レコード自体を書かない）。
 - `TypeInfo` のビット意味が実物と噛み合わない件（上記）。名前で判定するので動作には影響しないが、ordinal 専用メンバの判定条件は実入力で確認していない。
 - アーカイブの**索引メンバ（`/`）は読んでいない**。メンバ自身のシンボル表で判断するので実装上は不要だが、大きな `.lib`（CRT・SDK）では全メンバを parse するコストが効くはず。段階0の計測系で測ってから索引を使う判断を残す（`archive.rs` 冒頭に同じ趣旨のコメント）。
 - 薄いアーカイブ（`!<thin>`）は読み出すだけ。実入力で確認していない。
@@ -372,7 +407,10 @@ Import { Name: KERNEL32.dll, ImportLookupTableRVA: 0x2028, ImportAddressTableRVA
 - **2B-ii: インポートの書き出し（IAT）**。`Library::imports` を解決に繋ぎ、`.rdata` に import directory（DLL ごと 20 バイト + null）、ILT（8 バイト + null）、IAT（8 バイト）、hint/name エントリ、DLL 名を書いて `DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT]` を埋める。plain 名前（`Sleep`）は thunk（`jmp [__imp_Sleep]`）へ、`__imp_` 名前は IAT のスロットへ。`IMAGE_REL_AMD64_ADDR32NB` を `coff/relocate.rs` で開く（今の拒否がそこ）。
   - 合格条件: `needs_sleep` のような入力で `mold-link` の exe が実際に 42 で終わり、`llvm-readobj --coff-imports` が lld と同じ `Import { Name, ImportLookupTableRVA, ImportAddressTableRVA, Symbol }` を報告する。その上で段階0コーパス（`malloc`/`free`）がリンクできるかを見る。
   - 足場: `coff/import.rs`（読み取り済み）、`archive.rs` の `is_import`、`link/main.rs` の `Library::imports` と診断、`coff/writer.rs` の DataDirectory 配列。
-- 段階1（1A〜1E）と段階0はコミット済み。次は段階2の作業単位でコミットする。
+- **2C: `.drectve` と既定ライブラリ**。オブジェクトの `.drectve` セクション（`/DEFAULTLIB:"msvcrt.lib"` など）とアーカイブの `/DEFAULTLIB` ディレクティブメンバを読み、`/NODEFAULTLIB` が無い時に SDK/CRT の `.lib` を探索パスから引数として扱う。
+  - 合格条件: 段階0のコーパス（`malloc`/`free` を呼ぶ 300 オブジェクト、`msvcrt`/`kernel32` をインポート）が `mold-link` でリンクでき、`bench.exe` が exit 0 で動く。そこから lld-link（56 ms / 105 ms）と同じ入力・同じ機能設定で時間を比べる。
+  - 足場: `coff/archive.rs` のディレクティブ分類（いまは飛ばす）、`link/main.rs` の `read_inputs`/`select_members`、`parse_args` の `/DEFAULTLIB` 拒否（ここを開く）。
+- 段階2の読み取り・インポート書き出し（2A, 2B-i, 2B-ii）はコミット済み。次は 2C を単位にコミットする。
 
 
 

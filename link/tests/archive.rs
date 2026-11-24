@@ -87,7 +87,7 @@ fn a_library_gives_only_the_members_a_link_needs() {
 }
 
 #[test]
-fn an_import_is_named_as_an_import_rather_than_as_undefined() {
+fn an_import_library_answers_a_name_no_member_can() {
     let Some(tools) = tools() else {
         eprintln!("skipped: no COFF assembler found (set MOLD_COFF_CLANG to clang)");
         return;
@@ -97,35 +97,29 @@ fn an_import_is_named_as_an_import_rather_than_as_undefined() {
         return;
     };
 
-    // `entry` needs `answer`, and this library offers it as an import. An
-    // import address table is not written yet, so the link must fail -- but
-    // with the reason, the DLL and the library named, not a bare
-    // "undefined symbol" that sends the user looking elsewhere.
+    // `entry` needs `answer`, and this library offers it as an import from
+    // FAKE.dll. The name is therefore answered: the image is linked and
+    // records the import. Whether FAKE.dll exists on the machine is the
+    // loader's question, not the linker's -- lld behaves the same way -- so
+    // what is checked is that the import was understood and written.
     let lib = work.dir.join("fake.lib");
     write_import_library(&lib, "answer", "FAKE.dll", 7);
     let out = work.dir.join("fake.exe");
-    let log = work.dir.join("fake.log");
-    let (code, text) = run(
-        Path::new(env!("CARGO_BIN_EXE_mold-link")),
-        &[
-            "/MACHINE:X64",
-            "/SUBSYSTEM:CONSOLE",
-            "/ENTRY:entry",
-            "/NODEFAULTLIB",
-            "/FIXED",
-            &format!("/OUT:{}", out.display()),
-            work.object("entry").to_str().unwrap(),
-            lib.to_str().unwrap(),
-        ],
-        &log,
-    );
-    assert!(!matches!(code, Some(0)), "an unfulfilled import was linked");
-    assert!(
-        text.contains("answer is offered as an import from FAKE.dll"),
-        "the message was: {text}"
-    );
-    assert!(text.contains("stage-2"), "the message did not say when: {text}");
-    assert!(!out.exists(), "a failed link left an output file behind");
+    link_ours(&work, &out, &[&work.object("entry"), &lib]);
+    let (loaded, bytes) = load(&out);
+    let (rva, size) = loaded.import_directory;
+    assert_ne!(rva, 0, "the image records no import directory");
+    assert_eq!(size, 40, "one DLL should mean one entry and the null one");
+    let at = loaded.offset_of(rva).expect("the directory is placed");
+    let name_rva =
+        u32::from_le_bytes([bytes[at + 12], bytes[at + 13], bytes[at + 14], bytes[at + 15]]);
+    let name_at = loaded.offset_of(name_rva).expect("the DLL name is placed");
+    let dll: Vec<u8> = bytes[name_at..].iter().copied().take_while(|&b| b != 0).collect();
+    assert_eq!(dll, b"FAKE.dll", "the import names the wrong DLL");
+
+    // A member nobody needs is still not taken, even when another library's
+    // import answers the name: the two rules do not interfere.
+    assert!(!holds_pattern(&bytes, DECOY), "an unneeded member was linked in");
 }
 
 #[test]

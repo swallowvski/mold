@@ -15,7 +15,7 @@
 //! objects and run the result, single-threaded and measured before being
 //! made parallel.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -75,10 +75,11 @@ fn usage() -> String {
         "               [/SUBSYSTEM:CONSOLE|WINDOWS] [/NODEFAULTLIB]\n",
         "               [/FIXED[:YES|:NO]] [/NOLOGO] <objects and .lib files...>\n\n",
         "Links AMD64 COFF objects into a PE32+ image. A static .lib is read as\n",
-        "an archive and only the members a link needs are taken from it.\n\n",
-        "Not implemented yet: import libraries and their import address table,\n",
-        "/DEFAULTLIB, response files (@file), ASLR and base relocations\n",
-        "(/FIXED:NO), COMDAT selection, unwind info and PDB output. Options\n",
+        "an archive and only the members a link needs are taken from it; an\n",
+        "import library's names are answered with an import address table.\n\n",
+        "Not implemented yet: /DEFAULTLIB and the .drectve sections that imply\n",
+        "it, response files (@file), ASLR and base relocations (/FIXED:NO),\n",
+        "COMDAT selection, unwind info, exports and PDB output. Options\n",
         "outside that range are refused by name; see COFF_PROGRESS.md for the\n",
         "stage plan.\n",
     ]
@@ -103,10 +104,16 @@ fn main() {
         Err(err) => fatal!("{err}"),
     };
     let (mut inputs, mut libraries) = read_inputs(&args.inputs);
-    select_members(&mut inputs, &mut libraries, args.entry.as_deref().unwrap_or_default());
+    let entry_name = args.entry.clone().unwrap_or_default();
+    let imports = select_members(&mut inputs, &mut libraries, &entry_name);
     let mut link = layout(inputs);
     let definitions = collect_definitions(&link);
-    let entry = entry_ref(&link, args.entry.as_deref().unwrap_or_default());
+
+    // The import tables and the thunks that answer a plain name are part of
+    // the image's sections, so they are appended before anything is placed.
+    let placed = place_imports(&mut link, &imports);
+    let import_defs = placed.as_ref().map(|p| p.definitions.clone()).unwrap_or_default();
+    let entry = entry_ref(&link, &import_defs, &entry_name);
 
     let options = writer::Options {
         machine: IMAGE_FILE_MACHINE_AMD64,
@@ -117,6 +124,7 @@ fn main() {
         image_base: DEFAULT_IMAGE_BASE,
         section_alignment: DEFAULT_SECTION_ALIGNMENT,
         file_alignment: DEFAULT_FILE_ALIGNMENT,
+        imports: placed.as_ref().map(|p| p.directory),
     };
     let mut sections = std::mem::take(&mut link.sections);
 
@@ -126,7 +134,12 @@ fn main() {
         Ok(placement) => placement,
         Err(err) => fatal!("mold-link: {err}"),
     };
-    apply_relocations(&link, &definitions, &mut sections);
+    // The import tables name each other, and a thunk jumps through a slot,
+    // so those numbers can only be written once the placement is known.
+    if let Some(placed) = &placed {
+        patch_imports(&mut sections, placed);
+    }
+    apply_relocations(&link, &definitions, &import_defs, &mut sections);
     let image = writer::write(&options, &placement, &sections);
 
     // The image is complete before anything is written, and
@@ -264,10 +277,10 @@ struct Library<'a> {
     /// archive's index member, so it cannot disagree with the member it
     /// describes; the index is a lookup speed-up for later, once measured.
     symbols: HashMap<&'a [u8], usize>,
-    /// The names an import library offers, mapped to the DLL they come from.
-    /// They are kept so that needing one says what would have answered it,
-    /// instead of only "undefined".
-    imports: HashMap<Vec<u8>, Vec<u8>>,
+    /// What an import library offers, keyed by the plain name: a program may
+    /// ask for `Sleep` or `__imp_Sleep` and both name the same import. They
+    /// are kept so that needing one says which DLL answers it.
+    imports: HashMap<Vec<u8>, ImportOffer>,
 }
 
 /// One member of a library, with its object until the member is taken.
@@ -324,38 +337,27 @@ fn read_inputs(paths: &[PathBuf]) -> (Vec<Input<'static>>, Vec<Library<'static>>
         }
 
         // An import library's members name imported symbols but hold no
-        // code to place; linking them means writing an import address table.
-        // Their names are recorded so that a link which needs one is told
-        // that, rather than being told the symbol is undefined. A program
-        // may ask for either spelling: the plain name, and the `__imp_` one
-        // a linker promises beside it.
+        // code to place. Their names and DLLs are recorded so the link can
+        // answer a need with an entry in its import tables.
         for member in parsed.members.iter().filter(|m| m.is_import) {
             let label = format!("{}({})", library.name, display(&member.name));
             if let Ok(entry) = import::parse(&label, member.data)
                 && !entry.by_ordinal
+                && !entry.name.is_empty()
             {
-                library.imports.insert(entry.name.to_vec(), entry.dll.to_vec());
-                let mut thunk = b"__imp_".to_vec();
-                thunk.extend_from_slice(entry.name);
-                library.imports.insert(thunk, entry.dll.to_vec());
+                library.imports.insert(
+                    entry.name.to_vec(),
+                    ImportOffer {
+                        dll: entry.dll.to_vec(),
+                        name: entry.name.to_vec(),
+                        hint: entry.hint,
+                    },
+                );
             }
         }
         libraries.push(library);
     }
     (inputs, libraries)
-}
-
-/// The names an input declares but does not define.
-///
-/// The lifetimes are `'static` along this path because a `MappedFile` keeps
-/// its bytes for the length of the link; `mold-coff` itself stays generic.
-fn needs_of<'i>(input: &'i Input<'static>) -> impl Iterator<Item = &'static [u8]> + 'i {
-    input
-        .object
-        .symbols
-        .iter()
-        .filter(|s| s.record.storage_class == IMAGE_SYM_CLASS_EXTERNAL && !reader::is_defined(s))
-        .map(|s| s.name)
 }
 
 /// The names an input answers.
@@ -368,11 +370,69 @@ fn defines_of<'i>(input: &'i Input<'static>) -> impl Iterator<Item = &'static [u
         .map(|s| s.name)
 }
 
-/// Pulls members out of the libraries until the link has nothing left to
-/// ask them for. This is `link.exe`'s rule: a library is asked for a name
-/// only if the link needs it at that moment, a member is taken at most once,
-/// and a member taken for one name can make the link need another, so the
-/// question is asked again after each pass.
+/// The names an input refers to without defining them, each with whether the
+/// reference is a relative one from code. A relative reference to an imported
+/// function is answered by a thunk; a data reference is answered by the slot
+/// in the import address table itself, and the difference decides whether one
+/// is written.
+fn references_of(input: &Input<'static>) -> Vec<(&'static [u8], bool)> {
+    let mut out: Vec<(&'static [u8], bool)> = Vec::new();
+    for sym in &input.object.symbols {
+        if sym.record.storage_class == IMAGE_SYM_CLASS_EXTERNAL && !reader::is_defined(sym) {
+            out.push((sym.name, false));
+        }
+    }
+    for section in &input.object.sections {
+        for reloc in section.relocations {
+            // The record index counts auxiliary records, which the reader
+            // folded into their symbol.
+            let Some(sym) = input.object.symbol_at(reloc.symbol_table_index.get() as usize) else {
+                continue;
+            };
+            if reader::is_defined(sym) {
+                continue;
+            }
+            let relative = relocate::is_relative(reloc.symbol_type.get());
+            match out.iter_mut().find(|(name, _)| *name == sym.name) {
+                Some(entry) => entry.1 |= relative,
+                None => out.push((sym.name, relative)),
+            }
+        }
+    }
+    out
+}
+
+/// The plain name an import spelling refers to: a program may ask for
+/// `Sleep` or for `__imp_Sleep`, and both name the import of `Sleep`.
+fn import_name(name: &[u8]) -> &[u8] {
+    name.strip_prefix(b"__imp_").unwrap_or(name)
+}
+
+/// An import library's offer: a name, the DLL it comes from, and the hint
+/// that DLL's export table gives it.
+#[derive(Debug, Clone)]
+struct ImportOffer {
+    dll: Vec<u8>,
+    name: Vec<u8>,
+    hint: u16,
+}
+
+/// An import the link took. `thunk` says the plain spelling was asked for by
+/// a relative reference, so a jump through the table has to be written.
+#[derive(Debug)]
+struct Imported {
+    dll: Vec<u8>,
+    name: Vec<u8>,
+    hint: u16,
+    thunk: bool,
+}
+
+/// Pulls members out of the libraries, and takes note of the imports they
+/// cannot answer, until the link has nothing left to ask for. This is
+/// `link.exe`'s rule: a library is asked for a name only if the link needs it
+/// at that moment, a member is taken at most once, and a member taken for one
+/// name can make the link need another, so the question is asked again after
+/// each pass.
 ///
 /// Names are visited in sorted order and libraries in command-line order, so
 /// which member answers a name does not depend on a hash map's order or,
@@ -381,18 +441,41 @@ fn select_members(
     inputs: &mut Vec<Input<'static>>,
     libraries: &mut [Library<'static>],
     entry: &str,
-) {
+) -> Vec<Imported> {
+    // Keyed by the DLL's name folded to lower case, which is how the loader
+    // matches it, then by the imported name: two objects importing the same
+    // name from the same DLL share one entry, and the tables come out in the
+    // same order every run.
+    // Keyed by the DLL's name folded to lower case, which is how the loader
+    // matches it, then by the imported name: two objects importing the same
+    // name from the same DLL share one entry, and the tables come out in the
+    // same order every run. The value is how the DLL is spelled, the hint the
+    // library gave, and whether a thunk is needed.
+    type Taken = (Vec<u8>, u16, bool);
+    let mut taken: BTreeMap<(Vec<u8>, Vec<u8>), Taken> = BTreeMap::new();
+
     loop {
         let defined: HashSet<&'static [u8]> = inputs.iter().flat_map(defines_of).collect();
-        let mut wanted: Vec<&'static [u8]> =
-            inputs.iter().flat_map(needs_of).filter(|n| !defined.contains(n)).collect();
+        let mut wanted: Vec<&'static [u8]> = Vec::new();
+        let mut relative: HashMap<&'static [u8], bool> = HashMap::new();
+        for input in inputs.iter() {
+            for (name, is_relative) in references_of(input) {
+                *relative.entry(name).or_insert(false) |= is_relative;
+                if !defined.contains(name) {
+                    wanted.push(name);
+                }
+            }
+        }
+        wanted.retain(|name| !taken.keys().any(|(_, plain)| plain == import_name(name)));
         wanted.sort_unstable();
         wanted.dedup();
         // The entry symbol is asked of the libraries too, so a program that
         // starts inside a .lib is linked.
-        let entry_needed = !entry.is_empty() && !defined.contains(entry.as_bytes());
+        let entry_needed = !entry.is_empty()
+            && !defined.contains(entry.as_bytes())
+            && !taken.keys().any(|(_, plain)| plain == import_name(entry.as_bytes()));
         if wanted.is_empty() && !entry_needed {
-            return;
+            break;
         }
 
         let mut took = false;
@@ -425,26 +508,34 @@ fn select_members(
             }
         }
 
-        if !took {
-            // Nothing left to pull out. A name an import library would have
-            // answered gets that named before the generic message, which
-            // cannot say what would have satisfied it.
-            for name in &wanted {
-                for library in libraries.iter() {
-                    if let Some(dll) = library.imports.get(*name) {
-                        fatal!(
-                            "mold-link: {} is offered as an import from {} by {}; an import \
-                             address table comes in a later stage-2 step",
-                            display(name),
-                            display(dll),
-                            library.name
-                        );
+        // What no member answers, an import library may: the name comes from
+        // a DLL rather than from code to place. The thunk flag records which
+        // spelling the program used.
+        for name in
+            wanted.iter().copied().chain(if entry_needed { Some(entry.as_bytes()) } else { None })
+        {
+            for library in libraries.iter() {
+                let Some(offer) = library.imports.get(import_name(name)) else { continue };
+                let wants_thunk = name == offer.name && *relative.get(name).unwrap_or(&false);
+                let key = (offer.dll.to_ascii_lowercase(), offer.name.clone());
+                match taken.get_mut(&key) {
+                    Some((_, _, thunk)) => *thunk |= wants_thunk,
+                    None => {
+                        taken.insert(key, (offer.dll.clone(), offer.hint, wants_thunk));
                     }
                 }
+                took = true;
             }
-            return;
+        }
+        if !took {
+            break;
         }
     }
+
+    taken
+        .into_iter()
+        .map(|((_, name), (dll, hint, thunk))| Imported { dll, name, hint, thunk })
+        .collect()
 }
 
 /// Appends each input section to the output section of the same name, in
@@ -512,6 +603,7 @@ fn layout<'a>(inputs: Vec<Input<'a>>) -> Link<'a> {
 fn apply_relocations<'a>(
     link: &Link<'a>,
     definitions: &HashMap<&'a [u8], Definition>,
+    import_defs: &HashMap<Vec<u8>, Definition>,
     sections: &mut [writer::OutputSection],
 ) {
     let mut sites = Vec::new();
@@ -532,7 +624,7 @@ fn apply_relocations<'a>(
                         reloc.symbol_table_index.get()
                     );
                 };
-                let target = match definition_of(link, definitions, oi, sym) {
+                let target = match definition_of(link, definitions, import_defs, oi, sym) {
                     Some(target) => target,
                     None => fatal!(
                         "{}({}): undefined symbol: {}",
@@ -563,6 +655,7 @@ fn apply_relocations<'a>(
 fn definition_of<'a>(
     link: &Link<'a>,
     definitions: &HashMap<&'a [u8], Definition>,
+    import_defs: &HashMap<Vec<u8>, Definition>,
     object: usize,
     sym: &reader::Symbol<'_>,
 ) -> Option<relocate::Target> {
@@ -581,7 +674,12 @@ fn definition_of<'a>(
             offset: offset as u32 + sym.record.value.get(),
         });
     }
-    definitions.get(sym.name).map(|d| relocate::Target { section: d.section, offset: d.offset })
+    if let Some(d) = definitions.get(sym.name) {
+        return Some(relocate::Target { section: d.section, offset: d.offset });
+    }
+    // Or a name the import tables answer: the slot in the import address
+    // table, or the thunk that jumps through it.
+    import_defs.get(sym.name).map(|d| relocate::Target { section: d.section, offset: d.offset })
 }
 
 /// A name another object can be pointed at: where it came to rest, and who
@@ -629,9 +727,153 @@ fn collect_definitions<'a>(link: &Link<'a>) -> HashMap<&'a [u8], Definition> {
     definitions
 }
 
+/// Where the import structures came to rest, and what still needs an address
+/// written into it.
+#[derive(Debug)]
+struct ImportPlan {
+    /// The output section holding the tables, and the offset the block was
+    /// appended at.
+    section: usize,
+    base: usize,
+    /// Fields inside the block that hold the RVA of elsewhere in the block.
+    fixups: Vec<import::Fixup>,
+    directory: writer::DirectoryRef,
+    /// A thunk: the section and offset of a `jmp` through a slot, and the
+    /// section and offset of that slot.
+    thunks: Vec<(usize, usize, usize, usize)>,
+    /// The symbols the tables answer: `__imp_Sleep` at its slot in the
+    /// import address table, and `Sleep` at the thunk that jumps through it.
+    /// A synthesized name, so the key is owned rather than a borrow from an
+    /// object's string table.
+    definitions: HashMap<Vec<u8>, Definition>,
+}
+
+/// The output section with this name, added when the image does not have one
+/// yet.
+fn find_or_add(link: &mut Link<'static>, name: &[u8], characteristics: u32) -> usize {
+    if let Some(gi) = link.sections.iter().position(|s| s.name == name) {
+        return gi;
+    }
+    link.sections.push(writer::OutputSection::new(name.to_vec(), characteristics));
+    link.sections.len() - 1
+}
+
+/// Appends the import tables, and a thunk for every plain name a relative
+/// reference asked for, to the image's sections.
+fn place_imports(link: &mut Link<'static>, imports: &[Imported]) -> Option<ImportPlan> {
+    if imports.is_empty() {
+        return None;
+    }
+
+    // One entry per DLL. select_members hands the names over in a stable
+    // order, so the tables are byte-identical from run to run.
+    let mut dlls: Vec<import::Dll> = Vec::new();
+    for imported in imports {
+        let entry = import::Entry { name: imported.name.clone(), hint: imported.hint };
+        match dlls.iter_mut().find(|d| d.name.eq_ignore_ascii_case(&imported.dll)) {
+            Some(dll) => dll.entries.push(entry),
+            None => dlls.push(import::Dll { name: imported.dll.clone(), entries: vec![entry] }),
+        }
+    }
+    let plan = import::plan(&dlls);
+
+    let rdata = find_or_add(link, b".rdata", IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ);
+    let base = align_to(link.sections[rdata].contents.len() as u64, 8) as usize;
+    link.sections[rdata].contents.resize(base, 0);
+    link.sections[rdata].contents.extend_from_slice(&plan.bytes);
+
+    let mut definitions = HashMap::new();
+    let mut thunks = Vec::new();
+    for imported in imports {
+        let Some((_, slot)) = plan.slots.iter().find(|(name, _)| *name == imported.name) else {
+            continue;
+        };
+        // `__imp_Sleep` is the slot itself: a program reading the pointer
+        // gets the address of the eight bytes the loader fills in.
+        let mut pointer = b"__imp_".to_vec();
+        pointer.extend_from_slice(&imported.name);
+        definitions.insert(
+            pointer,
+            Definition { section: rdata, offset: (base + slot) as u32, file: usize::MAX },
+        );
+
+        // The plain spelling has to be something a `call` can reach, so it
+        // becomes a jump through the slot. Its displacement is written once
+        // the sections have addresses.
+        if imported.thunk {
+            let text = find_or_add(
+                link,
+                b".text",
+                IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+            );
+            let at = align_to(link.sections[text].contents.len() as u64, 16) as usize;
+            // Padding inside code is `int3`, so running into it traps.
+            link.sections[text].contents.resize(at, 0xcc);
+            link.sections[text].contents.extend_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+            definitions.insert(
+                imported.name.clone(),
+                Definition { section: text, offset: at as u32, file: usize::MAX },
+            );
+            thunks.push((text, at, rdata, base + slot));
+        }
+    }
+
+    Some(ImportPlan {
+        section: rdata,
+        base,
+        fixups: plan.fixups,
+        directory: writer::DirectoryRef {
+            section: rdata,
+            offset: base as u32,
+            size: plan.directory_size as u32,
+        },
+        thunks,
+        definitions,
+    })
+}
+
+/// Writes the addresses the import tables and thunks could not name before
+/// the sections had them.
+fn patch_imports(sections: &mut [writer::OutputSection], plan: &ImportPlan) {
+    let base_rva = sections[plan.section].rva + plan.base as u32;
+    for fixup in &plan.fixups {
+        let at = plan.base + fixup.at;
+        let value = base_rva + fixup.target as u32;
+        if at + fixup.width > sections[plan.section].contents.len() {
+            fatal!(
+                "mold-link: an import fixup at offset {at:#x} runs past the {} bytes of .rdata",
+                sections[plan.section].contents.len()
+            );
+        }
+        if fixup.width == 8 {
+            // A PE32+ lookup or address table entry: the RVA in a 64-bit
+            // word, with the ordinal flag clear because this is a name.
+            sections[plan.section].contents[at..at + 8]
+                .copy_from_slice(&u64::from(value).to_le_bytes());
+        } else if fixup.width == 4 {
+            sections[plan.section].contents[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        } else {
+            fatal!("mold-link: an import fixup is {} bytes wide", fixup.width);
+        }
+    }
+
+    for (text, at, rdata, slot) in &plan.thunks {
+        // `jmp qword ptr [rip + disp]`: measured from the byte after the
+        // six-byte instruction, not from its start.
+        let target = sections[*rdata].rva + *slot as u32;
+        let next = sections[*text].rva + *at as u32 + 6;
+        let displacement = target.wrapping_sub(next) as i32;
+        sections[*text].contents[at + 2..at + 6].copy_from_slice(&displacement.to_le_bytes());
+    }
+}
+
 /// The entry symbol, in the form the writer needs: which output section it
 /// is in and how far into it. The section's RVA is the writer's to assign.
-fn entry_ref(link: &Link<'_>, entry: &str) -> writer::EntryRef {
+fn entry_ref(
+    link: &Link<'_>,
+    import_defs: &HashMap<Vec<u8>, Definition>,
+    entry: &str,
+) -> writer::EntryRef {
     for (oi, input) in link.inputs.iter().enumerate() {
         for sym in &input.object.symbols {
             if sym.name != entry.as_bytes() || !reader::is_defined(sym) {
@@ -653,10 +895,12 @@ fn entry_ref(link: &Link<'_>, entry: &str) -> writer::EntryRef {
             };
         }
     }
-    fatal!(
-        "mold-link: /ENTRY:{entry}: no input object defines it (stage 1 reads no libraries, so \
-         there is no CRT entry symbol either)"
-    );
+    // An entry point can be an import too: a program whose start is a
+    // library's function reaches it through the thunk.
+    if let Some(definition) = import_defs.get(entry.as_bytes()) {
+        return writer::EntryRef { section: definition.section, offset: definition.offset };
+    }
+    fatal!("mold-link: /ENTRY:{entry}: no input object or import defines it")
 }
 
 fn display(name: &[u8]) -> std::borrow::Cow<'_, str> {

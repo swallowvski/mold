@@ -7,11 +7,11 @@
 //! the position the record names. Both are easy to get wrong, and both are
 //! wrong silently: the image links and runs somewhere else.
 //!
-//! Only the relative types are applied here. `ADDR32NB` waits for base
-//! relocations, and the section-relative types (`SECTION`, `SECREL`) for
-//! the unwind and debug info wait for their consumers; writing those
-//! numbers before anything reads them would only put addresses in the
-//! image that no one consults.
+//! Only the relative types and `ADDR32NB` are applied here. The
+//! section-relative types (`SECTION`, `SECREL`) wait for the unwind and
+//! debug info that reads them, and `ADDR64` waits for a consumer: writing
+//! numbers before anything consults them only puts addresses in the image
+//! that no one reads.
 
 use std::fmt;
 
@@ -71,19 +71,34 @@ fn relative_bias(kind: u16) -> Option<i64> {
     }
 }
 
+/// True when a relocation type measures a distance from the field itself,
+/// which is what decides whether an imported function needs a thunk in front
+/// of its slot in the import address table.
+pub fn is_relative(kind: u16) -> bool {
+    relative_bias(kind).is_some()
+}
+
 /// Patches every site with the distance to its target.
 pub fn apply(
     sections: &mut [OutputSection],
     sites: &[(Site, Target)],
 ) -> Result<(), RelocateError> {
     for (site, target) in sites {
-        let Some(bias) = relative_bias(site.kind) else {
-            return Err(relocate_error!(
-                "the relocation type {:#x} is not applied yet: ADDR32NB waits for base \
-                 relocations, and the section-relative types for unwind and debug info \
-                 (stage 2)",
-                site.kind
-            ));
+        let bias = match relative_bias(site.kind) {
+            Some(bias) => bias,
+            None if site.kind == IMAGE_REL_AMD64_ADDR32NB => {
+                // An absolute RVA field: applied in place, and the loop
+                // carries on to the relocations after it.
+                apply_addr32nb(sections, site, target)?;
+                continue;
+            }
+            None => {
+                return Err(relocate_error!(
+                    "the relocation type {:#x} is not applied yet: the section-relative types \
+                     for unwind and debug info come in stage 2",
+                    site.kind
+                ));
+            }
         };
 
         let (Some(section), Some(target_section)) =
@@ -128,6 +143,46 @@ pub fn apply(
         sections[site.section].contents[from..from + size_of::<u32>()]
             .copy_from_slice(&displacement.to_le_bytes());
     }
+    Ok(())
+}
+
+/// Writes an `ADDR32NB` field: the target's RVA, with what the assembler
+/// left in the field as the addend. Such a field is absolute in RVA terms,
+/// so it stays right however the sections are arranged. An image that may
+/// be moved from its preferred base (`/FIXED:NO`) needs a base relocation
+/// record for it too, which comes with that option.
+fn apply_addr32nb(
+    sections: &mut [OutputSection],
+    site: &Site,
+    target: &Target,
+) -> Result<(), RelocateError> {
+    let (Some(section), Some(target_section)) =
+        (sections.get(site.section), sections.get(target.section))
+    else {
+        return Err(relocate_error!(
+            "a relocation names section {} or {}, which the image does not have",
+            site.section,
+            target.section
+        ));
+    };
+    let from = site.offset as usize;
+    if from + size_of::<u32>() > section.contents.len() {
+        return Err(relocate_error!(
+            "the relocation field at {:#x} of section {} runs past its {} bytes",
+            site.offset,
+            String::from_utf8_lossy(&section.name),
+            section.contents.len()
+        ));
+    }
+    let addend = u32::from_le_bytes([
+        section.contents[from],
+        section.contents[from + 1],
+        section.contents[from + 2],
+        section.contents[from + 3],
+    ]);
+    let value = target_section.rva.wrapping_add(target.offset).wrapping_add(addend);
+    sections[site.section].contents[from..from + size_of::<u32>()]
+        .copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
 
@@ -182,6 +237,69 @@ mod tests {
     }
 
     #[test]
+    fn addr32nb_holds_the_targets_rva() {
+        // A pointer field that names something elsewhere in the image: the
+        // field gets the target's RVA, plus whatever the assembler left in
+        // it as an addend.
+        let mut sections = vec![
+            code(vec![0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3]),
+            OutputSection {
+                name: b".rdata".to_vec(),
+                characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+                contents: vec![0x00, 0x00, 0x00, 0x00],
+                rva: 0x2000,
+                file_offset: 0x400,
+            },
+        ];
+        sections[0].rva = 0x1000;
+        let sites = vec![(
+            Site { section: 1, offset: 0, kind: IMAGE_REL_AMD64_ADDR32NB },
+            Target { section: 0, offset: 1 },
+        )];
+        apply(&mut sections, &sites).unwrap();
+        assert_eq!(sections[1].contents, 0x1001u32.to_le_bytes());
+
+        // The field's own contents are the addend, so a non-zero start adds.
+        sections[1].contents.copy_from_slice(&4u32.to_le_bytes());
+        apply(&mut sections, &sites).unwrap();
+        assert_eq!(sections[1].contents, 0x1005u32.to_le_bytes());
+    }
+
+    #[test]
+    fn an_addr32nb_does_not_stop_the_relocations_after_it() {
+        // The bug this pins: applying one absolute RVA field used to end the
+        // pass, leaving every later relocation -- of any type -- untouched.
+        let mut sections = vec![code(vec![
+            0xe9, 0x00, 0x00, 0x00, 0x00, // a call measured from after its field
+            0x00, 0x00, 0x00, 0x00, // an ADDR32NB field
+            0x00, 0x00, 0x00, 0x00, // and another
+        ])];
+        sections[0].rva = 0x1000;
+        apply(
+            &mut sections,
+            &[
+                (
+                    Site { section: 0, offset: 1, kind: IMAGE_REL_AMD64_REL32 },
+                    Target { section: 0, offset: 20 },
+                ),
+                (
+                    Site { section: 0, offset: 5, kind: IMAGE_REL_AMD64_ADDR32NB },
+                    Target { section: 0, offset: 20 },
+                ),
+                (
+                    Site { section: 0, offset: 9, kind: IMAGE_REL_AMD64_ADDR32NB },
+                    Target { section: 0, offset: 0 },
+                ),
+            ],
+        )
+        .unwrap();
+        let bytes = &sections[0].contents;
+        assert_eq!(&bytes[1..5], &0x0fu32.to_le_bytes()[..], "the call was not patched");
+        assert_eq!(&bytes[5..9], &0x1014u32.to_le_bytes()[..], "the first RVA field");
+        assert_eq!(&bytes[9..13], &0x1000u32.to_le_bytes()[..], "the second RVA field");
+    }
+
+    #[test]
     fn rel32_variants_move_the_base_further_on() {
         let mut sections = vec![code(vec![0xe9, 0x00, 0x00, 0x00, 0x00])];
         apply(
@@ -222,12 +340,12 @@ mod tests {
         let err = apply(
             &mut sections,
             &[(
-                Site { section: 0, offset: 1, kind: IMAGE_REL_AMD64_ADDR32NB },
+                Site { section: 0, offset: 1, kind: IMAGE_REL_AMD64_SECREL },
                 Target { section: 0, offset: 0 },
             )],
         )
-        .expect_err("ADDR32NB was applied");
-        assert!(err.to_string().contains("base relocations"), "{err}");
+        .expect_err("a section-relative relocation was applied");
+        assert!(err.to_string().contains("not applied yet"), "{err}");
 
         // A field that runs off the end of its section is a bad object, not
         // a wild write.

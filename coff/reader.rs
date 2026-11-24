@@ -63,7 +63,7 @@ pub struct Object<'a> {
     pub string_table: &'a [u8],
 }
 
-impl Object<'_> {
+impl<'a> Object<'a> {
     /// The symbol a record index names -- a relocation's
     /// `symbol_table_index`, or an auxiliary record's reference to another
     /// symbol. The index counts every record, auxiliary ones included,
@@ -75,7 +75,7 @@ impl Object<'_> {
     /// whose relocation points into the middle of one is malformed, and
     /// reading the auxiliary bytes as a symbol would invent a name and a
     /// section out of them.
-    pub fn symbol_at(&self, record_index: usize) -> Option<&Symbol<'_>> {
+    pub fn symbol_at(&self, record_index: usize) -> Option<&Symbol<'a>> {
         // Symbols are kept in record order, so the last one beginning at or
         // before this record is the only candidate.
         let i = self.symbols.partition_point(|sym| sym.index <= record_index);
@@ -321,10 +321,17 @@ fn symbol_name<'a>(
     record: &'a SymbolRecord,
     string_table: &'a [u8],
 ) -> Result<&'a [u8], ReadError> {
-    if record.name != [0; 8] {
+    // A name longer than eight bytes is stored as four zero bytes and a
+    // four-byte offset into the string table, inside the name field itself.
+    // The record's Value field is a separate thing: reading the offset from
+    // there, or treating only an all-zero name field as long, gives a symbol
+    // an empty name -- and an empty name matches whatever asks for nothing.
+    if record.name[..4] != [0, 0, 0, 0] {
         return Ok(padded_name(&record.name));
     }
-    let offset = record.value.get() as usize;
+    let offset =
+        u32::from_le_bytes([record.name[4], record.name[5], record.name[6], record.name[7]])
+            as usize;
     if offset < string_table.len() {
         Ok(cstr_at(string_table, offset))
     } else {
@@ -421,6 +428,7 @@ mod tests {
         dir: PathBuf,
         entry: Vec<u8>,
         answer: Vec<u8>,
+        long_name: Vec<u8>,
     }
 
     impl Drop for Fixtures {
@@ -440,7 +448,8 @@ mod tests {
         fs::create_dir_all(&dir).ok()?;
         let entry = assemble(&clang, &src.join("entry.s"), &dir.join("entry.obj"))?;
         let answer = assemble(&clang, &src.join("answer.s"), &dir.join("answer.obj"))?;
-        Some(Fixtures { dir, entry, answer })
+        let long_name = assemble(&clang, &src.join("longname.s"), &dir.join("longname.obj"))?;
+        Some(Fixtures { dir, entry, answer, long_name })
     }
 
     fn assemble(clang: &OsStr, src: &Path, obj: &Path) -> Option<Vec<u8>> {
@@ -566,6 +575,41 @@ mod tests {
         bytes[16..18].copy_from_slice(&240u16.to_le_bytes());
         let err = parse("entry.obj", &bytes).expect_err("an image read as an object");
         assert!(err.to_string().contains("not an object file"), "{err}");
+    }
+
+    #[test]
+    fn a_name_too_long_for_a_record_is_read_from_the_string_table() {
+        // A COFF name longer than eight bytes lives in the string table,
+        // addressed by four zero bytes and a binary offset inside the name
+        // field. Read it wrongly and the symbol comes back with no name at
+        // all, which matches any request for nothing.
+        let Some(fix) = fixtures() else {
+            skip_without_assembler();
+            return;
+        };
+        let obj = parse("longname.obj", &fix.long_name).unwrap();
+        let names: Vec<String> =
+            obj.symbols.iter().map(|s| String::from_utf8_lossy(s.name).into_owned()).collect();
+        let long = obj
+            .symbols
+            .iter()
+            .find(|s| s.name == b"a_very_long_symbol_name_that_does_not_fit_eight_bytes")
+            .unwrap_or_else(|| panic!("the long name was not resolved: {names:?}"));
+        for name in &names {
+            assert!(!name.is_empty(), "a symbol came back with no name: {names:?}");
+        }
+
+        // An offset past the table is refused rather than answered with an
+        // empty name. The record's index comes from the parsed symbol, so the
+        // bytes patched are the symbol's own record and not one of the
+        // auxiliary records that share the table.
+        let mut bytes = fix.long_name.clone();
+        let file = record_from_bytes::<FileHeader>(&bytes);
+        let table = file.pointer_to_symbol_table.get() as usize;
+        let at = table + long.index * size_of::<SymbolRecord>() + 4;
+        bytes[at..at + 4].copy_from_slice(&100_000u32.to_le_bytes());
+        let err = parse("longname.obj", &bytes).expect_err("an out-of-range long name");
+        assert!(err.to_string().contains("long-name offset"), "{err}");
     }
 
     #[test]
