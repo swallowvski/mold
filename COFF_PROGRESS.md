@@ -18,7 +18,11 @@
 - rustc 1.100.0 / cargo 1.100.0（`stable-x86_64-pc-windows-msvc`）。
 - Visual Studio Community 2026（`C:\Program Files\Microsoft Visual Studio\18\Community`）。MSVC toolset 14.16.27023 / 14.50.35717。`cl.exe`, `link.exe`, `ml64.exe`, `lib.exe`, `dumpbin.exe` は `VC\Tools\MSVC\14.50.35717\bin\Hostx64\x64`。`VC\Tools\Llvm\**\bin` は clang-format/tidy のみ。
 - rustup 同梱（PATH 外）: `...\lib\rustlib\x86_64-pc-windows-msvc\bin\` の `llvm-readobj.exe`, `llvm-objdump.exe`, `rust-lld.exe`（`-flavor link` で COFF ドライバが起動する汎用ドライバ）など。`clang` / `llvm-mc` は同梱されない。
-- 1A で winget（v1.29.380）から `LLVM.LLVM` 23.1.6 を導入済み → `C:\Program Files\LLVM\bin` に `clang.exe`（Target: x86_64-pc-windows-msvc）、`lld-link.exe`（LLD 23.1.6）、`llvm-readobj.exe`, `llvm-objdump.exe`。**このセッションのシェルはインストール前の PATH を引き継いでいる**ので、`clang` は絶対パスまたは `MOLD_COFF_CLANG` で指定する。
+- 1A で winget（v1.29.380）から `LLVM.LLVM` 23.1.6 を導入済み → `C:\Program Files\LLVM\bin` に `clang.exe`（Target: x86_64-pc-windows-msvc）、`lld-link.exe`（LLD 23.1.6）、`llvm-readobj.exe`, `llvm-objdump.exe`。**MSI は PATH を登録しない**ため、`HKCU\Environment` の Path に `C:\Program Files\LLVM\bin` を追記し、`WM_SETTINGCHANGE` をブロードキャストした後で DSH を再起動した。現在は**新規シェルでもこのセッションでも `clang` / `lld-link` / `llvm-readobj` が素の名前で解決できる**（AGENTS.md のコマンドをそのまま実行して通過）。残る注意:
+  - User PATH の末尾に `;` が残り空エントリが1つある（カレントディレクトリが検索対象に入る挙動。不要なら `-split ';' | ? { $_ }` で掃除）。
+  - `cl.exe` / `link.exe` / `ml64.exe` は PATH に無い（MSVC は vcvars 前提）。段階0で `link.exe` を測るときは `VC\Auxiliary\Build\vcvars64.bat` 経由かフルパス。
+  - `mold-link.exe` / `mold.exe` は `target\debug\` または `target\release\` にあり、意図通り PATH 外。コマンド例はフルパスで書く。
+  - テストは `MOLD_COFF_CLANG` / `MOLD_COFF_LLD_LINK` / `MOLD_COFF_READOBJ` でツールを指定できる（PATH に無い環境向けの逃げ道。現在は不要）。
 - rustc の既定リンカー（x86_64-pc-windows-msvc）は `link.exe` のまま（実測で確認）。段階0は `link.exe` と `lld-link.exe` の両方を測る。
 - 実行確認の作法: `Start-Process -Wait -PassThru` はこの環境でハングするため **直接起動して `$LASTEXITCODE`** を読む。
 
@@ -224,25 +228,71 @@ cargo build --release --locked -p mold -p mold-link    # 1m27s, exit 0
 - `target\release\mold.exe` 32,546,816 B、`mold-link.exe` 560,640 B。`mold --version` → `mold 3.0.0 (331ac663668dc0b1f4949403854613b9b1913025; compatible with GNU ld)`。**既存の CLI は無傷**。
 - 修正: `cli/build.rs` は ICF を `-Wl,--icf=all` で探していたが、MSVC では link.exe がその表記を「無効なオプション」として無視し LNK4044 を出す（探针は成功と読むので毎回警告が出ていた）。MSVC ターゲットでは追加しないよう条件を追加。実測で **rustc が MSVC リリースビルドで既に `/OPT:REF,ICF` を link.exe に渡している**ことを確認したので、機能を失ってもいない。再ビルドで警告は消えた。
 
-### PATH の実態（未確認だった項目の解消）
+### PATH の件（解消済み）
 
-- `LLVM.LLVM` 23.1.6 の MSI は **PATH を登録していない**（`[Environment]::GetEnvironmentVariable('Path','Machine'|'User')` のいずれにも `C:\Program Files\LLVM\bin` は無い）。つまり新規ターミナルでも `clang` / `lld-link` / `llvm-readobj` は通らない。
-- 今のところ効く方法: (1) `cargo test` 実行前に `$env:PATH = 'C:\Program Files\LLVM\bin;' + $env:PATH`、(2) `MOLD_COFF_CLANG` などの環境変数、(3) 絶対パス。
-- User PATH への永続追加は管理者権限不要で可能（HKCU の書き込みなのでこのサンドボックスでは承認が要る）。未実施。
+- `LLVM.LLVM` 23.1.6 の MSI は PATH を登録していなかった（HKLM/HKCU ともに無し）。原因はインストーラの既定動作で、「add to PATH」機能が入らないため。
+- 対応: `HKCU\Environment` の Path に `C:\Program Files\LLVM\bin` を追記 → `SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, "Environment")` を発行 → DSH を再起動。.NET の `SetEnvironmentVariable` はブロードキャストしないので、**アプリを再起動しただけでは古い環境が残り続ける**（Explorer のキャッシュを使うため）。ここがはまりどころ。
+- 確認（再起動後のセッションで、環境変数の設定も PATH の組み立ても一切せずに実行）: `clang` / `lld-link` / `llvm-readobj` / `llvm-objdump` が素の名前で解決、AGENTS.md の 1A 再現ブロックがそのままで exit 0、`cargo test --locked --workspace --lib` と `-p mold-link --test stage1` が全件 pass・skip 表記なし。
+
+## 段階0: リンク単体の計測（状態: 完了）
+
+スクリプト: `tools/coff-stage0.ps1`（コミット済み。成果物と中間物は `target/bench/stage0/` に置くので git 対象外）。
+
+```powershell
+pwsh -NoProfile -File tools/coff-stage0.ps1 -Units 300 -Functions 30 -Reps 3
+# オブジェクトを作り直さずに再計測だけ:  -SkipGenerate
+```
+
+固定した入力（マニフェスト）:
+
+- AMD64 COFF オブジェクト 300 個、各ユニット 30 関数。生成は `clang --target=x86_64-pc-windows-msvc -c -O1`（clang 23.1.6）。ユニットは 1 本ずつ前ユニットの関数を呼ぶ鎖になっており、クロスオブジェクトの未定義外部シンボルと `REL32` 再配置が実際に発生する。ユニット 0 に `main` がある（CRT スタートアップが要求するため）。オブジェクト合計 1,580,388 B。
+- リンカへの引数は **clang ドライバが実際に出すコマンドラインから採った**（`-defaultlib:libcmt -defaultlib:oldnames`、`-libpath:` 5 本＝MSVC / Windows SDK / compiler-rt、オブジェクト 300 本、計 305 引数）。計測側が制御する `/OUT`・`/DEBUG*`・`/INCREMENTAL*`・`/NOLOGO` だけを差し替え、**両リンカには同一の応答ファイル**を渡した。link.exe には `vcvars64.bat` が作る環境（INCLUDE/LIB）を与える。
+- 環境: ネイティブ Windows（WSL 経由なし）。`link.exe` 14.50.35717、`lld-link` 23.1.6。
+
+実測（各構成 3 回。`first_ms` は 1 回目＝キャッシュが冷たい側、`best_ms`/`median_ms` はそれ以降）:
+
+| 構成 | first ms | best ms | median ms | image | PDB |
+| --- | --- | --- | --- | --- | --- |
+| link.exe `/INCREMENTAL:NO /DEBUG:NONE` | 353.9 | 339.1 | 353.9 | 721,920 | 0 |
+| link.exe `/INCREMENTAL:NO /DEBUG` | 392.3 | 392.3 | 401.6 | 1,107,968 | 7,704,576 |
+| lld-link `/INCREMENTAL:NO /DEBUG:NONE` | 58.4 | **56.1** | 62.4 | 725,504 | 0 |
+| lld-link `/INCREMENTAL:NO /DEBUG` | 109.0 | **105.1** | 109.0 | 1,114,112 | 7,798,784 |
+| link.exe `/INCREMENTAL /DEBUG` (pass 1) | 409.8 | 409.8 | 409.8 | 1,526,784 | 8,876,032 |
+| link.exe `/INCREMENTAL /DEBUG` (pass 2..) | 309.4 | 309.0 | 313.6 | 1,526,784 | 13,350,912 |
+
+読み取り（段階2以降の合格線）:
+
+- 超えるべき基準は link.exe ではなく **lld-link**。この入力で lld-link は link.exe の約 6.0 倍（PDB なし: 339 → 56 ms）、約 3.7 倍（PDB あり: 392 → 105 ms）。`mold-link` は同じ機能設定で **56 ms（PDB なし）／105 ms（PDB あり）** を下回ることが目標になる。
+- lld-link にとって PDB 書き出しは 56 → 105 ms（+88%）。段階4の PDB 生成が安ければ、そこが最も分かりやすい勝ち筋。
+- link.exe の増分リンクは「入力を変えずに再リンク」でも 410 → 309 ms（約 25%）で、PDB は 8.9 → 13.4 MB に膨らむ。`link.exe` に留まる動機にはならない。
+- 計測した `bench.exe` は実行できて exit 0（数字は動く成果物に対するもの）。
+
+この計測の留保:
+
+- コーパスは合成。ユニット間の参照は 1 本ずつの鎖だけで、実プロジェクトのような密な参照グラフ・テンプレートの多様性・大きな `.data`/`.rdata`・多数の DLL インポートは無い。実プロジェクトを基準にする場合は `-Work` を変えて同じ手順で測れる。
+- プロセス単体の wall time だけで、工程別（解析／解決／配置／再配置／出力）の時間は測っていない。段階4で比較するなら工程別の計測を足す。
+- 3 回とも同じ実行セッションで回すので FS キャッシュは温かい。コールドスタートは `first_ms` に部分的に現れる（例: link.exe PDB なし 353.9 vs 339.1）。
+- 再実行（`-SkipGenerate`）では lld-link が 63.9 ms（PDB なし）／112.6 ms（PDB あり）、link.exe が 336.8 ms／387.7 ms。上の表とは 10〜15% 違う。**比較は同じ実行内で取った組で読む**（この回は lld は link.exe の約 5.3 倍／約 3.4 倍）。
+
+### この回の小さな手当て
+
+- `mold-link` に `/HELP`・`/?`・`-h`・`--help` と `/VERSION`・`--version` を追加（それまでは未知オプション扱いのメッセージ出ていた）。usage には段階1の範囲と**まだやらない範囲**（`.lib`/アーカイブ、`@file`、ASLR/ベース再配置、IAT、COMDAT、アンワインド、PDB）を書いた。テスト1件追加。
+- User PATH の末尾に残っていた空エントリ（`;`）を除去し `WM_SETTINGCHANGE` を再ブロードキャスト。`C:\Program Files\LLVM\bin` の登録はそのまま（このセッションの環境は次回起動時に反映される）。
 
 ## 未確認事項
 
 - mold 本体（`elf`/`macho`）の shell テストsuite は Windows で実行していない（bash と ELF ツールチェーンが必要。このセッションから WSL は `Wsl/E_ACCESSDENIED` で使えない）。ユニットテスト（13 + 13）は実行済み。
-- `mold-link` は `-OUT file`（空白区切り）に未対応（`:` 形式のみ）。`/HELP`・`--version` も未実装で、未知オプション扱いのメッセージが出る。段階3（Cargo 対応）で見直す。
+- `mold-link` は `-OUT file`（空白区切り）に未対応（`:` 形式のみ）。段階3（Cargo 対応）で見直す。
 - 未解決・重複の診断は lld のような `>>> referenced by ...` 行を出さない（段階2で検討）。
 - `core.autocrlf = true` で `.gitattributes` が無い。新規ファイルは LF で作成済み、既存の `common/path.rs`・`common/tar.rs` の作業ツリーは CRLF。コミット時はインデックス側で LF に正規化される（`git diff --check` はクリーン）。
-- 段階0（計測）は未実施: 実プロジェクトのリンク入力を固定して `link.exe` と `lld-link.exe` を測る手順は用意済みだが、対象プロジェクトが決まっていない。
+- 段階0は合成コーパスで実測済み。**実プロジェクトを基準にした計測は未実施**（対象の指定待ち）。
 
-## 次の1件（候補）
+## 次の1件
 
-- **段階0**: 計測。`lld-link.exe` と `link.exe` のリンク単体をネイティブ Windows で PDB あり/なしで比較し、`link.exe` の増分リンクを別に測る。比較対象のプロジェクト指定が必要。
-- **段階2**: SDK と CRT（静的・インポート `.lib`、IAT、`.drectve`、COMDAT と弱外部、x64 アンワインド、ベース再配置）。`mold-link` の `!` アーカイブ拒否と `/FIXED:NO` 拒否がここを開く箇所。
-- **段階1のコミット**: 現在の差分は作業ツリーのみ（`git status` 参照）。区切りでコミットするなら 1A/1B/1C/1D/1E とバグ修正に分けても良い。
+- **段階2: SDK と CRT**。静的／インポート `.lib`、IAT と `__imp_` シンボル、`.drectve` と `/DEFAULTLIB`、COMDAT 選択と弱外部シンボル、x64 アンワインド情報（`.pdata`/`.xdata`/`UNWIND_INFO`）、ベース再配置と ASLR（`/FIXED:NO` を開く）。
+  - 受け入れには段階0のコーパスがそのまま使える。`mold-link` が CRT 付き 300 オブジェクトをリンクできて `bench.exe` が動き、lld-link の 56 ms（PDB なし）／105 ms（PDB あり）と時間を比べる。
+  - 足場になる現状の拒否箇所: `link/main.rs` の `read_inputs` にある `!<arch>` 拒否、`parse_args` の `/DEFAULTLIB` 拒否と `/FIXED:NO` 拒否、`coff/relocate.rs` の `ADDR32NB` 拒否。
+- 段階1（1A〜1E）と段階0はコミット済み。次は段階2の作業単位でコミットする。
 
 
 

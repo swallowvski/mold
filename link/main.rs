@@ -24,6 +24,7 @@ use mold_coff::{reader, relocate, writer};
 use mold_common::bits::align_to;
 use mold_common::fatal;
 use mold_common::mapped_file::MappedFile;
+use mold_common::out;
 use mold_common::output_file::OutputFile;
 
 /// The options stage 1 understands.
@@ -54,10 +55,47 @@ struct Link<'a> {
     uninitialized_data: u32,
 }
 
+/// What the command line asked for: a link, or a message to print and be
+/// done. The second is a result rather than an exit so that it stays
+/// testable.
+#[derive(Debug)]
+enum Command {
+    Link(Args),
+    Report(String),
+}
+
+/// What `mold-link` takes, and what it does not do yet. A user of
+/// `link.exe` should learn the difference here, not by trial and error.
+fn usage() -> String {
+    [
+        &format!("mold-link {}: mold's COFF/PE linker\n\n", env!("CARGO_PKG_VERSION"))[..],
+        "usage: mold-link /OUT:<file> /ENTRY:<symbol> [/MACHINE:X64]\n",
+        "               [/SUBSYSTEM:CONSOLE|WINDOWS] [/NODEFAULTLIB]\n",
+        "               [/FIXED[:YES|:NO]] [/NOLOGO] <objects...>\n\n",
+        "Stage 1 links AMD64 COFF objects into a fixed-base PE32+ console image.\n",
+        "Not implemented yet: libraries and archives (.lib, /DEFAULTLIB), response\n",
+        "files (@file), ASLR and base relocations (/FIXED:NO), the import address\n",
+        "table, COMDAT selection, unwind info and PDB output. Options outside that\n",
+        "range are refused by name; see COFF_PROGRESS.md for the stage plan.\n",
+    ]
+    .join("")
+}
+
+fn version() -> String {
+    match mold_common::GIT_HASH {
+        Some(hash) => format!("mold-link {} ({hash})", env!("CARGO_PKG_VERSION")),
+        None => format!("mold-link {}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
 fn main() {
     mold_common::error::install_panic_hook();
     let args = match parse_args(std::env::args_os().skip(1)) {
-        Ok(args) => args,
+        Ok(Command::Report(text)) => {
+            out!("{text}");
+            mold_common::error::exit_after_cleanup(0);
+        }
+        Ok(Command::Link(args)) => args,
         Err(err) => fatal!("{err}"),
     };
     let inputs = read_inputs(&args.inputs);
@@ -99,7 +137,7 @@ fn main() {
 /// without one is an error rather than a guess at the next word. A problem
 /// comes back as the message to print, so these checks are testable without
 /// exiting the process, and the driver decides how loudly to report them.
-fn parse_args<I>(args: I) -> Result<Args, String>
+fn parse_args<I>(args: I) -> Result<Command, String>
 where
     I: IntoIterator<Item = OsString>,
 {
@@ -180,6 +218,10 @@ where
                 };
             }
             "NOLOGO" => {}
+            // Both spellings users reach for: link.exe's `/HELP` and `/?,
+            // and the `--help` and `--version` of every other tool.
+            "HELP" | "?" | "H" | "-HELP" | "-?" => return Ok(Command::Report(usage())),
+            "VERSION" | "-VERSION" => return Ok(Command::Report(version())),
             other => {
                 return Err(format!("mold-link: /{other}: this option is not supported yet"));
             }
@@ -203,7 +245,7 @@ where
             "mold-link: ASLR and base relocations come in stage 2; pass /FIXED for now".to_owned()
         );
     }
-    Ok(a)
+    Ok(Command::Link(a))
 }
 
 /// Opens and parses each input. `reader::parse` tells an object file from
@@ -450,8 +492,26 @@ fn display(name: &[u8]) -> std::borrow::Cow<'_, str> {
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<Args, String> {
+    fn parse(args: &[&str]) -> Result<Command, String> {
         parse_args(args.iter().map(OsString::from))
+    }
+
+    /// The options a link would run with, or a panic saying what came back
+    /// instead - a message where a link was asked for is a bug.
+    fn link_args(args: &[&str]) -> Args {
+        match parse(args) {
+            Ok(Command::Link(args)) => args,
+            Ok(Command::Report(text)) => panic!("asked to link, got a message: {text}"),
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    fn message(args: &[&str]) -> String {
+        match parse(args) {
+            Ok(Command::Report(text)) => text,
+            Ok(Command::Link(_)) => panic!("asked for a message, got a link"),
+            Err(err) => panic!("{err}"),
+        }
     }
 
     const FULL: &[&str] = &[
@@ -467,7 +527,7 @@ mod tests {
 
     #[test]
     fn stage1_options_are_read() {
-        let a = parse(FULL).unwrap();
+        let a = link_args(FULL);
         assert_eq!(a.output, PathBuf::from("a.exe"));
         assert_eq!(a.entry.as_deref(), Some("answer"));
         assert_eq!(a.subsystem, IMAGE_SUBSYSTEM_WINDOWS_CUI);
@@ -476,15 +536,14 @@ mod tests {
 
         // `-` is accepted for `/`, as link.exe and lld-link both allow, and
         // the GUI subsystem is spelled WINDOWS.
-        let a = parse(&[
+        let a = link_args(&[
             "-ENTRY:x",
             "-MACHINE:x64",
             "-SUBSYSTEM:windows",
             "-FIXED",
             "-OUT:x.exe",
             "x.obj",
-        ])
-        .unwrap();
+        ]);
         assert_eq!(a.entry.as_deref(), Some("x"));
         assert_eq!(a.subsystem, IMAGE_SUBSYSTEM_WINDOWS_GUI);
     }
@@ -505,7 +564,7 @@ mod tests {
         .expect_err("/FIXED:NO was taken as /FIXED");
         assert!(err.contains("ASLR"), "{err}");
 
-        let a = parse(&["/FIXED:YES", "/ENTRY:a", "/OUT:x.exe", "x.obj"]).unwrap();
+        let a = link_args(&["/FIXED:YES", "/ENTRY:a", "/OUT:x.exe", "x.obj"]);
         assert!(a.is_fixed);
         let err = parse(&["/FIXED:MAYBE", "/ENTRY:a", "/OUT:x.exe", "x.obj"])
             .expect_err("an unset value was accepted");
@@ -541,5 +600,20 @@ mod tests {
 
         let err = parse(&["/OUT", "/ENTRY:answer", "/FIXED", "a.obj"]).unwrap_err();
         assert!(err.contains("an argument is required"), "{err}");
+    }
+
+    #[test]
+    fn asked_politely_it_says_what_it_is_and_what_it_takes() {
+        for arg in ["/HELP", "/?", "-h", "--help"] {
+            let text = message(&[arg]);
+            assert!(text.starts_with("mold-link "), "{arg}: {text}");
+            assert!(text.contains("/OUT:<file>"), "{arg}: {text}");
+            // The stage limits belong in the message: a user of link.exe
+            // should learn what is missing here, not by trial and error.
+            assert!(text.contains("Not implemented yet"), "{arg}: {text}");
+        }
+        for arg in ["/VERSION", "--version"] {
+            assert!(message(&[arg]).starts_with("mold-link "), "{arg}");
+        }
     }
 }
