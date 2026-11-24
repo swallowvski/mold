@@ -15,11 +15,13 @@
 //! objects and run the result, single-threaded and measured before being
 //! made parallel.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use mold_coff::archive;
 use mold_coff::coff::*;
+use mold_coff::import;
 use mold_coff::{reader, relocate, writer};
 use mold_common::bits::align_to;
 use mold_common::fatal;
@@ -71,12 +73,14 @@ fn usage() -> String {
         &format!("mold-link {}: mold's COFF/PE linker\n\n", env!("CARGO_PKG_VERSION"))[..],
         "usage: mold-link /OUT:<file> /ENTRY:<symbol> [/MACHINE:X64]\n",
         "               [/SUBSYSTEM:CONSOLE|WINDOWS] [/NODEFAULTLIB]\n",
-        "               [/FIXED[:YES|:NO]] [/NOLOGO] <objects...>\n\n",
-        "Stage 1 links AMD64 COFF objects into a fixed-base PE32+ console image.\n",
-        "Not implemented yet: libraries and archives (.lib, /DEFAULTLIB), response\n",
-        "files (@file), ASLR and base relocations (/FIXED:NO), the import address\n",
-        "table, COMDAT selection, unwind info and PDB output. Options outside that\n",
-        "range are refused by name; see COFF_PROGRESS.md for the stage plan.\n",
+        "               [/FIXED[:YES|:NO]] [/NOLOGO] <objects and .lib files...>\n\n",
+        "Links AMD64 COFF objects into a PE32+ image. A static .lib is read as\n",
+        "an archive and only the members a link needs are taken from it.\n\n",
+        "Not implemented yet: import libraries and their import address table,\n",
+        "/DEFAULTLIB, response files (@file), ASLR and base relocations\n",
+        "(/FIXED:NO), COMDAT selection, unwind info and PDB output. Options\n",
+        "outside that range are refused by name; see COFF_PROGRESS.md for the\n",
+        "stage plan.\n",
     ]
     .join("")
 }
@@ -98,7 +102,8 @@ fn main() {
         Ok(Command::Link(args)) => args,
         Err(err) => fatal!("{err}"),
     };
-    let inputs = read_inputs(&args.inputs);
+    let (mut inputs, mut libraries) = read_inputs(&args.inputs);
+    select_members(&mut inputs, &mut libraries, args.entry.as_deref().unwrap_or_default());
     let mut link = layout(inputs);
     let definitions = collect_definitions(&link);
     let entry = entry_ref(&link, args.entry.as_deref().unwrap_or_default());
@@ -248,28 +253,198 @@ where
     Ok(Command::Link(a))
 }
 
-/// Opens and parses each input. `reader::parse` tells an object file from
-/// an image by what is in it, not by its name, so a misnamed input is still
-/// read correctly.
-fn read_inputs(paths: &[PathBuf]) -> Vec<Input<'static>> {
+/// A `.lib` named on the command line. Its members are candidates: a member
+/// joins the link only when it defines a name the link still needs, which is
+/// what separates a library from a list of objects.
+struct Library<'a> {
+    name: String,
+    members: Vec<Candidate<'a>>,
+    /// Symbol name to the first member defining it, in archive order. The
+    /// map is built from the members' own symbol tables rather than from the
+    /// archive's index member, so it cannot disagree with the member it
+    /// describes; the index is a lookup speed-up for later, once measured.
+    symbols: HashMap<&'a [u8], usize>,
+    /// The names an import library offers, mapped to the DLL they come from.
+    /// They are kept so that needing one says what would have answered it,
+    /// instead of only "undefined".
+    imports: HashMap<Vec<u8>, Vec<u8>>,
+}
+
+/// One member of a library, with its object until the member is taken.
+struct Candidate<'a> {
+    name: Vec<u8>,
+    object: Option<reader::Object<'a>>,
+    taken: bool,
+}
+
+/// Opens and parses each input. The format is decided by what is in the
+/// file, not by its name: a `.lib` that is an archive is read as one, and an
+/// input named `.obj` that turns out to be something else is refused by
+/// `reader::parse`.
+fn read_inputs(paths: &[PathBuf]) -> (Vec<Input<'static>>, Vec<Library<'static>>) {
     let mut inputs = Vec::new();
+    let mut libraries = Vec::new();
+
     for path in paths {
         let name = path.display().to_string();
         let Some(mf) = MappedFile::open(path) else {
             fatal!("mold-link: cannot open {name}");
         };
-        if mf.data().starts_with(b"!<arch>") {
-            fatal!(
-                "mold-link: {name}: an archive; import libraries and .lib files are read in \
-                 stage 2"
-            );
+        if !archive::is_archive(mf.data()) {
+            match reader::parse(&name, mf.data()) {
+                Ok(object) => inputs.push(Input { name, object }),
+                Err(err) => fatal!("{err}"),
+            }
+            continue;
         }
-        match reader::parse(&name, mf.data()) {
-            Ok(object) => inputs.push(Input { name, object }),
+
+        let parsed = match archive::Archive::parse(&name, mf.data()) {
+            Ok(parsed) => parsed,
             Err(err) => fatal!("{err}"),
+        };
+        let mut library =
+            Library { name, members: Vec::new(), symbols: HashMap::new(), imports: HashMap::new() };
+        for member in parsed.objects() {
+            let label = format!("{}({})", library.name, display(&member.name));
+            let object = match reader::parse(&label, member.data) {
+                Ok(object) => object,
+                Err(err) => fatal!("{err}"),
+            };
+            let index = library.members.len();
+            for sym in &object.symbols {
+                if sym.record.storage_class == IMAGE_SYM_CLASS_EXTERNAL && reader::is_defined(sym) {
+                    library.symbols.entry(sym.name).or_insert(index);
+                }
+            }
+            library.members.push(Candidate {
+                name: member.name.clone(),
+                object: Some(object),
+                taken: false,
+            });
+        }
+
+        // An import library's members name imported symbols but hold no
+        // code to place; linking them means writing an import address table.
+        // Their names are recorded so that a link which needs one is told
+        // that, rather than being told the symbol is undefined. A program
+        // may ask for either spelling: the plain name, and the `__imp_` one
+        // a linker promises beside it.
+        for member in parsed.members.iter().filter(|m| m.is_import) {
+            let label = format!("{}({})", library.name, display(&member.name));
+            if let Ok(entry) = import::parse(&label, member.data)
+                && !entry.by_ordinal
+            {
+                library.imports.insert(entry.name.to_vec(), entry.dll.to_vec());
+                let mut thunk = b"__imp_".to_vec();
+                thunk.extend_from_slice(entry.name);
+                library.imports.insert(thunk, entry.dll.to_vec());
+            }
+        }
+        libraries.push(library);
+    }
+    (inputs, libraries)
+}
+
+/// The names an input declares but does not define.
+///
+/// The lifetimes are `'static` along this path because a `MappedFile` keeps
+/// its bytes for the length of the link; `mold-coff` itself stays generic.
+fn needs_of<'i>(input: &'i Input<'static>) -> impl Iterator<Item = &'static [u8]> + 'i {
+    input
+        .object
+        .symbols
+        .iter()
+        .filter(|s| s.record.storage_class == IMAGE_SYM_CLASS_EXTERNAL && !reader::is_defined(s))
+        .map(|s| s.name)
+}
+
+/// The names an input answers.
+fn defines_of<'i>(input: &'i Input<'static>) -> impl Iterator<Item = &'static [u8]> + 'i {
+    input
+        .object
+        .symbols
+        .iter()
+        .filter(|s| s.record.storage_class == IMAGE_SYM_CLASS_EXTERNAL && reader::is_defined(s))
+        .map(|s| s.name)
+}
+
+/// Pulls members out of the libraries until the link has nothing left to
+/// ask them for. This is `link.exe`'s rule: a library is asked for a name
+/// only if the link needs it at that moment, a member is taken at most once,
+/// and a member taken for one name can make the link need another, so the
+/// question is asked again after each pass.
+///
+/// Names are visited in sorted order and libraries in command-line order, so
+/// which member answers a name does not depend on a hash map's order or,
+/// later, on which thread got there first.
+fn select_members(
+    inputs: &mut Vec<Input<'static>>,
+    libraries: &mut [Library<'static>],
+    entry: &str,
+) {
+    loop {
+        let defined: HashSet<&'static [u8]> = inputs.iter().flat_map(defines_of).collect();
+        let mut wanted: Vec<&'static [u8]> =
+            inputs.iter().flat_map(needs_of).filter(|n| !defined.contains(n)).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        // The entry symbol is asked of the libraries too, so a program that
+        // starts inside a .lib is linked.
+        let entry_needed = !entry.is_empty() && !defined.contains(entry.as_bytes());
+        if wanted.is_empty() && !entry_needed {
+            return;
+        }
+
+        let mut took = false;
+        for library in libraries.iter_mut() {
+            // The indices are gathered before any member is taken, so the
+            // scan of the symbol map is not mutated underneath it.
+            let mut chosen: Vec<usize> = Vec::new();
+            let lookups = wanted.iter().copied().chain(if entry_needed {
+                Some(entry.as_bytes())
+            } else {
+                None
+            });
+            for name in lookups {
+                if let Some(&index) = library.symbols.get(name)
+                    && !library.members[index].taken
+                    && !chosen.contains(&index)
+                {
+                    chosen.push(index);
+                }
+            }
+            for index in chosen {
+                let member = &mut library.members[index];
+                member.taken = true;
+                let object = member.object.take().unwrap();
+                inputs.push(Input {
+                    name: format!("{}({})", library.name, display(&member.name)),
+                    object,
+                });
+                took = true;
+            }
+        }
+
+        if !took {
+            // Nothing left to pull out. A name an import library would have
+            // answered gets that named before the generic message, which
+            // cannot say what would have satisfied it.
+            for name in &wanted {
+                for library in libraries.iter() {
+                    if let Some(dll) = library.imports.get(*name) {
+                        fatal!(
+                            "mold-link: {} is offered as an import from {} by {}; an import \
+                             address table comes in a later stage-2 step",
+                            display(name),
+                            display(dll),
+                            library.name
+                        );
+                    }
+                }
+            }
+            return;
         }
     }
-    inputs
 }
 
 /// Appends each input section to the output section of the same name, in

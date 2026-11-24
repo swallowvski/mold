@@ -5,6 +5,7 @@
 - リポジトリ: `C:/Users/taill/source/mold`（`git rev-parse --show-toplevel` の表示）
 - ブランチ: `main`
 - 基点コミット: `331ac663668dc0b1f4949403854613b9b1913025`（"Fix CI"）
+- ここまでのコミット（`git log --oneline 331ac66..`）: `c54e0f9f9` 段階1（1A〜1E と Windows 固有の修正）、`e53e55b6a` 段階0の計測系と `mold-link` の `--help`。**2A の差分（`coff/archive.rs` など）はまだ作業ツリーのみ**（コミットは依頼された回に行う）。
 - 作業開始時の `git status --short --untracked-files=all`: `?? AGENTS.md` のみ。既存の COFF 実装なし。
 - 変更前ワークスペースメンバー（`Cargo.toml`）: `["cli", "common", "elf", "macho", "arch/*", "tests"]`。`coff/` は未作成だった。
 - ソース規模（参考）: `common` 28ファイル/4572行、`elf` 80ファイル/37532行、`macho` 71ファイル/41900行、`cli` 3ファイル/167行、`tests` 4ファイル/1106行。
@@ -274,10 +275,85 @@ pwsh -NoProfile -File tools/coff-stage0.ps1 -Units 300 -Functions 30 -Reps 3
 - 3 回とも同じ実行セッションで回すので FS キャッシュは温かい。コールドスタートは `first_ms` に部分的に現れる（例: link.exe PDB なし 353.9 vs 339.1）。
 - 再実行（`-SkipGenerate`）では lld-link が 63.9 ms（PDB なし）／112.6 ms（PDB あり）、link.exe が 336.8 ms／387.7 ms。上の表とは 10〜15% 違う。**比較は同じ実行内で取った組で読む**（この回は lld は link.exe の約 5.3 倍／約 3.4 倍）。
 
-### この回の小さな手当て
+### 段階0の回の小さな手当て（`/HELP` と PATH）
 
 - `mold-link` に `/HELP`・`/?`・`-h`・`--help` と `/VERSION`・`--version` を追加（それまでは未知オプション扱いのメッセージ出ていた）。usage には段階1の範囲と**まだやらない範囲**（`.lib`/アーカイブ、`@file`、ASLR/ベース再配置、IAT、COMDAT、アンワインド、PDB）を書いた。テスト1件追加。
 - User PATH の末尾に残っていた空エントリ（`;`）を除去し `WM_SETTINGCHANGE` を再ブロードキャスト。`C:\Program Files\LLVM\bin` の登録はそのまま（このセッションの環境は次回起動時に反映される）。
+
+## 段階2: SDK と CRT
+
+### 2A — 静的 `.lib`（COFF アーカイブ）の読み出しとメンバ選択（状態: 完了）
+
+新規: `coff/archive.rs`（コンテナ読み出し専用）、`link/tests/archive.rs`、`link/tests/common/mod.rs`（統合テスト共通の手当て: ツール解決・一時ディレクトリ・リンカ実行・画像読み返し・パターン検索。stage1.rs もこれを使うようにした）、`tests/coff/fixtures/archive/{entry.s,hidden.s,decoy.s,user.s}`。
+
+実装:
+- `coff/archive.rs` は `!<arch>` / `!<thin>` の**MSVC 系譜**だけを扱う。メンバ名は `/` 終端、長い名前は `//` 文字列表への `/オフセット`（MSVC の `lib.exe` は `/` 終端、`llvm-ar` は NUL 終端。**両方**読む）、索引メンバ（`/`）は読まない。メンバが必要かどうかの判断は**メンバ自身のシンボル表**から行うので、アーカイブ工具が書いた索引と食い違う余地がない。索引は計測後の高速化として置く（`archive.rs` 冒頭に明記）。
+- メンバの分類: COFF オブジェクト（AMD64/i386/ARM64 の機械番号を持つ）／インポートライブラリのスタブ（`IMAGE_FILE_LIBRARY` 設定）／ディレクティブ（`/DEFAULTLIB`、`/LINKER`）やパス文字列（どちらもでない）。ディレクティブのようなテキストをファイルヘッダとして読むと機械番号を捏造してしまうため、機械番号の whitelist で弾く。
+- `link/main.rs`: 入力は `!<arch>` ならアーカイブとして読み、**メンバは候補**として保持する。`select_members` が `link.exe` の規則どおりに、今未解決の名前を定義するメンバだけを順に取り込む（①メンバは高々1回取られる ②取ったメンバが新たな必要を作るので取り込むまで質問を繰り返す ③名前はソート順、ライブラリはコマンドライン順で走査するので、採用と出力順はハッシュ順やスレッド順に依存しない——AGENTS.md の 4 に対応）。`/ENTRY` のシンボルもライブラリに尋ねる。
+- インポートライブラリの名前は `Library::imports` に控えておき、未解決の時に「`kernel32.lib` is offered only as an import; an import address table comes in a later stage-2 step」という形で**未対応の入力と対象が分かる**診断にする（段階1Until の「アーカイブは段階2で読む」拒否は削除）。
+
+自分のテストが先に捕まえた不具合（実データで壊れる類のもの）:
+- `archive.rs` の `decimal` が**ヘッダの数値フィールドの前置空白を飛ばさなかった**。`lib.exe` はサイズを右寄せで書くため、全メンバのサイズが 0 と読まれ、**アーカイブの中の定義がすべて消える**ところだった。実アーカイブを触る前に気づいた形跡がない（テストは左寄せだけを作っていた）。専用回帰テスト `a_right_aligned_size_is_still_a_size` を追加して固定。
+- テストの `decoy.s` を素の `.byte` にしたため、`call decoy` した画像が実行時にクラッシュ（0xC0000005）。マーカーを即値に埋めた命令（`movabsq $0xdeadbeefcafebabe, %rax`）に直し、探すバイト列は `be ba fe ca ef be ad de`（リトルエンディアン符号）として固定。
+- メンバが増えても画像サイズは変わらなかった（FileAlignment 512 のブロックに収まる）。サイズ比較は良い検査でないので、**マーカーの有無**だけを見る形にした。
+
+検証（`cargo test --locked -p mold-link` と実機 e2e、いずれもネイティブ Windows・PATH 上の `clang`/`llvm-ar`/`lld-link`）:
+- `llvm-ar rcs parts.lib a-quite-long-member-name.obj decoy.obj`（長いメンバ名で `//` 文字列表を通す）
+- `mold-link entry.obj parts.lib` → exit 0、**mold.exe の終了コード 42**、decoy マーカー **無し**（未参照のメンバは取らない）
+- `mold-link user.obj parts.lib` → exit 0、**42**、decoy マーカー **有り**（必要になったメンバは取る）
+- `lld-link` が同一入力で**同じ2つの判定**（無し／有り）をし、ローダーが見る項目は一致
+- 2つの `.lib`（`first.lib` に decoy、`second.lib` に hidden）で、後から書いたライブラリが未解決を埋められることを確認（exit 42）。`first.lib` だけの時は `entry.obj(.text): undefined symbol: answer` で失敗し、**出力ファイルは残らない**
+- `mold-coff` 22（archive 6 を含む）／`mold-link` 4 + 統合 4／`mold-common` 22／`mold-elf` 13／`mold-macho` 13 — 全 pass、skip 表記なし
+- `cargo check --locked --workspace --all-targets` exit 0、`cargo build --release --locked -p mold -p mold-link` exit 0（`mold --version` は `mold 3.0.0 (e53e55b6a…; compatible with GNU ld)` のまま無傷）、`cargo fmt --check` と `cargo clippy --locked -p mold-coff -p mold-link --all-targets` クリーン、`git diff --check` クリーン
+
+```powershell
+# 再実行
+cargo test --locked -p mold-coff -p mold-link
+cargo test --locked -p mold-link --test archive -- --nocapture
+```
+
+- `mold-link` の usage も実際の範囲に合わせて更新（`.lib` は読む、読むのはアーカイブまででインポートライブラリと IAT はまだ、と明記）。
+
+
+
+
+### 2B-i — インポートライブラリの読み取りと診断（状態: 完了）
+
+新規: `coff/import.rs`、`coff/examples/inspect-import.rs`（診断用の例。`cargo check --all-targets` でビルドされ、実行は手動）。`link/tests/common/mod.rs` に `write_import_library`（SDK のパスに依存しない合成 `.lib`）。`link/tests/archive.rs` に診断の統合テスト1件。
+
+**実物で確定した形式**（Windows SDK 10.0.26100.0 の `kernel32.lib`）:
+
+- 1399 メンバ。うち **3 がオブジェクト**（`.debug$S` だけを持つメタデータ）、**1396 がインポートスタブ**。
+- インポートメンバ = 20 バイトのヘッダ + `Sleep\0` + `KERNEL32.dll\0`。ヘッダはオブジェクトのファイルヘッダと同形で、**セクション数の位置に `0xffff`** が入る（LLVM の `coff_file_header::isImportLibrary()` と同じ識別子）。`OrdinalHint` は DLL のエクスポート名テーブルの hint（Sleep は 1480）。`SizeOfData` は名前の合計長。
+- `TypeInfo` の下位2ビットは LLVM の定義では import type（0 = ordinal）だが、Sleep のメンバは `0x0004`（→ 0）で**名前を持っている**。lld も名前で読むので、うちも名前で判定し、名前が空のメンバだけ ordinal として扱う。
+- `__imp_Sleep` という名前は**メンバ中には存在しない**。ツールが見せる `Sleep` と `__imp_Sleep` はリンカが合成する。よって解決・診断とも両方の綴りを受け付ける。
+
+捕まえた実バグ（2A の自分のコード）:
+
+- 2A の分類は `IMAGE_FILE_LIBRARY` 特徴フラグを見ていたが、**MSVC の kernel32.lib はメンバにそのフラグを設定していない**。結果、1399 メンバがすべて「オブジェクトでもインポートでもない」として**黙って無視**され、診断はただの `undefined symbol: Sleep` になっていた。識別子を `0xffff` に修正し、特徴フラグは互換フォールバックとして残した（専用テスト `a_library_characteristic_also_names_a_stub`）。原因は「実 `.lib` を一度も読んだことがなかった」こと。
+- import メンバの名前収集も壊れていた（`reader::parse` でシンボル表を読もうとしていたが、インポートメンバにシンボル表は無い）。`Library::imports` は常に空だった。
+
+検証:
+
+```powershell
+cargo run -p mold-coff --example inspect-import -- 'C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\um\x64\kernel32.lib' Sleep
+# → kernel32.lib: 1399 members, 3 objects, 1396 import stubs + Sleep メンバ 39 バイトの 16 進ダンプ
+
+mold-link /MACHINE:X64 /SUBSYSTEM:CONSOLE /ENTRY:entry /NODEFAULTLIB /FIXED /OUT:sleep.exe needs_sleep.obj <kernel32.lib>
+# → exit 1、出力なし、
+# mold: fatal: mold-link: Sleep is offered as an import from KERNEL32.dll by C:\...\kernel32.lib;
+#           an import address table comes in a later stage-2 step
+```
+
+同じ入力の参照（`lld-link`）は exit 0、`ref.exe` は 42 で終了。lld が書く構造＝次回の目標形:
+
+```
+Import { Name: KERNEL32.dll, ImportLookupTableRVA: 0x2028, ImportAddressTableRVA: 0x2038, Symbol: Sleep (1480) }
+```
+
+（ILT と IAT は別配列、8 バイトのエントリ + null。オブジェクト側の再配置は `0x7 IMAGE_REL_AMD64_REL32 Sleep (7)` で、plain 名前を指す → lld は thunk 解决的な扱いをする）
+
+テスト: `mold-coff` 28（archive 7 + import 5 + reader 8 + writer 3 + relocate 5）、`mold-link` 4 + 統合 5（archive 3 + stage1 2）— 全 pass、skip 無し。`cargo check --locked --workspace --all-targets`・`cargo clippy -p mold-coff -p mold-link --all-targets`・`cargo fmt --check`・`cargo build --release --locked -p mold -p mold-link`・`git diff --check` いずれも clean。
 
 ## 未確認事項
 
@@ -285,13 +361,17 @@ pwsh -NoProfile -File tools/coff-stage0.ps1 -Units 300 -Functions 30 -Reps 3
 - `mold-link` は `-OUT file`（空白区切り）に未対応（`:` 形式のみ）。段階3（Cargo 対応）で見直す。
 - 未解決・重複の診断は lld のような `>>> referenced by ...` 行を出さない（段階2で検討）。
 - `core.autocrlf = true` で `.gitattributes` が無い。新規ファイルは LF で作成済み、既存の `common/path.rs`・`common/tar.rs` の作業ツリーは CRLF。コミット時はインデックス側で LF に正規化される（`git diff --check` はクリーン）。
+- 段階2の残り。**インポートの書き出し（IAT）は未実装**（インポートメンバは読み、名前は `Sleep` と `__imp_Sleep` の両方で記憶し、必要時には DLL 名つきの診断を出す。配置はしない）。ordinal のみのインポート（名前の無いメンバ）は名前で要求できないので未対応。`.drectve` セクションと `/DEFAULTLIB` ディレクティブメンバは読まずに飛ばす。COMDAT 選択（`$` 付きセクション名と選択型）、弱外部シンボル、x64 アンワインド（`.pdata`/`.xdata`/`UNWIND_INFO`）、ベース再配置と ASLR（`/FIXED:NO`）も未実装。
+- `TypeInfo` のビット意味が実物と噛み合わない件（上記）。名前で判定するので動作には影響しないが、ordinal 専用メンバの判定条件は実入力で確認していない。
+- アーカイブの**索引メンバ（`/`）は読んでいない**。メンバ自身のシンボル表で判断するので実装上は不要だが、大きな `.lib`（CRT・SDK）では全メンバを parse するコストが効くはず。段階0の計測系で測ってから索引を使う判断を残す（`archive.rs` 冒頭に同じ趣旨のコメント）。
+- 薄いアーカイブ（`!<thin>`）は読み出すだけ。実入力で確認していない。
 - 段階0は合成コーパスで実測済み。**実プロジェクトを基準にした計測は未実施**（対象の指定待ち）。
 
 ## 次の1件
 
-- **段階2: SDK と CRT**。静的／インポート `.lib`、IAT と `__imp_` シンボル、`.drectve` と `/DEFAULTLIB`、COMDAT 選択と弱外部シンボル、x64 アンワインド情報（`.pdata`/`.xdata`/`UNWIND_INFO`）、ベース再配置と ASLR（`/FIXED:NO` を開く）。
-  - 受け入れには段階0のコーパスがそのまま使える。`mold-link` が CRT 付き 300 オブジェクトをリンクできて `bench.exe` が動き、lld-link の 56 ms（PDB なし）／105 ms（PDB あり）と時間を比べる。
-  - 足場になる現状の拒否箇所: `link/main.rs` の `read_inputs` にある `!<arch>` 拒否、`parse_args` の `/DEFAULTLIB` 拒否と `/FIXED:NO` 拒否、`coff/relocate.rs` の `ADDR32NB` 拒否。
+- **2B-ii: インポートの書き出し（IAT）**。`Library::imports` を解決に繋ぎ、`.rdata` に import directory（DLL ごと 20 バイト + null）、ILT（8 バイト + null）、IAT（8 バイト）、hint/name エントリ、DLL 名を書いて `DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT]` を埋める。plain 名前（`Sleep`）は thunk（`jmp [__imp_Sleep]`）へ、`__imp_` 名前は IAT のスロットへ。`IMAGE_REL_AMD64_ADDR32NB` を `coff/relocate.rs` で開く（今の拒否がそこ）。
+  - 合格条件: `needs_sleep` のような入力で `mold-link` の exe が実際に 42 で終わり、`llvm-readobj --coff-imports` が lld と同じ `Import { Name, ImportLookupTableRVA, ImportAddressTableRVA, Symbol }` を報告する。その上で段階0コーパス（`malloc`/`free`）がリンクできるかを見る。
+  - 足場: `coff/import.rs`（読み取り済み）、`archive.rs` の `is_import`、`link/main.rs` の `Library::imports` と診断、`coff/writer.rs` の DataDirectory 配列。
 - 段階1（1A〜1E）と段階0はコミット済み。次は段階2の作業単位でコミットする。
 
 

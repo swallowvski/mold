@@ -15,6 +15,14 @@ pub const IMAGE_FILE_LARGE_ADDRESS_AWARE: u16 = 0x0020;
 pub const IMAGE_FILE_BYTES_REVERSED_LO: u16 = 0x0080;
 pub const IMAGE_FILE_32BIT_MACHINE: u16 = 0x0100;
 pub const IMAGE_FILE_DEBUG_STRIPPED: u16 = 0x0200;
+/// Set on the members of an import library: they name imported symbols but
+/// hold no code or data for a link to place.
+pub const IMAGE_FILE_LIBRARY: u16 = 0x2000;
+/// An import library's member has this where an object file has its section
+/// count. Microsoft's tools and LLVM's reader both identify a member by it;
+/// the `IMAGE_FILE_LIBRARY` characteristic is not reliable on its own, and
+/// real SDK libraries (`kernel32.lib` among them) do not set it per member.
+pub const IMAGE_LIBRARY_MEMBER_SECTIONS: u16 = 0xffff;
 pub const IMAGE_FILE_BYTES_REVERSED_HI: u16 = 0x8000;
 
 // The Characteristics field of a section header.

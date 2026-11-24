@@ -1,0 +1,372 @@
+//! The `!<arch>` container a `.lib` file is built from.
+//!
+//! `common::archive_file` reads the same container for the ELF backends and
+//! knows GNU's and BSD's member-name spellings. MSVC's flavour differs in
+//! the details of those fields: a member name carries a trailing `/`, a long
+//! name is `/` plus an offset into the `//` member and ends with `/` or NUL
+//! depending on which tool wrote the archive, and the index members are not
+//! GNU's layout -- `llvm-ar` writes both the GNU index and MSVC's, MSVC's
+//! `lib.exe` writes only its own. This module reads the container and says
+//! which members are COFF objects, leaving the member's contents to
+//! [`crate::reader`], the same code path a `.obj` on the command line takes.
+//!
+//! The symbol index members are not read here. Whether a member is needed
+//! is answered by that member's own symbol table, which every archiver
+//! writes and which cannot disagree with the member it describes. The index
+//! is a lookup speed-up for a later stage, once measured, not a source of
+//! truth.
+
+use std::fmt;
+
+use mold_common::record::record_from_bytes;
+
+use crate::coff::{FileHeader, IMAGE_FILE_LIBRARY};
+
+const MAGIC: &[u8] = b"!<arch>\n";
+const THIN_MAGIC: &[u8] = b"!<thin>\n";
+
+/// One archive member header: 16 bytes of name, 16 of date, 6 of user id,
+/// 6 of group id, 8 of mode, 10 of size, then a two-byte terminator.
+const HEADER_SIZE: usize = 60;
+
+/// True when `bytes` begins like an archive, which is how the caller decides
+/// to read it as one rather than as an object.
+pub fn is_archive(bytes: &[u8]) -> bool {
+    bytes.starts_with(MAGIC) || bytes.starts_with(THIN_MAGIC)
+}
+
+/// An archive that cannot be walked. The offset is named so the reader of
+/// the message can find the member header that asked for bytes the file
+/// does not have.
+#[derive(Debug)]
+pub enum ArchiveError {
+    Truncated { name: String, offset: usize },
+    MalformedHeader { name: String, offset: usize },
+}
+
+impl fmt::Display for ArchiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ArchiveError::Truncated { name, offset } => {
+                write!(f, "{name}: an archive member at offset {offset} runs past the end")
+            }
+            ArchiveError::MalformedHeader { name, offset } => {
+                write!(f, "{name}: the archive member header at offset {offset} is malformed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ArchiveError {}
+
+/// One member of an archive, with the name it stores and its bytes.
+#[derive(Debug)]
+pub struct Member<'a> {
+    /// The member's own name, long names already resolved.
+    pub name: Vec<u8>,
+    pub data: &'a [u8],
+    /// False for a member that is not a COFF object: the index members, the
+    /// long-name table, a linker directive, or an import library's stub.
+    pub is_object: bool,
+    /// True for the members an import library is made of. They look like
+    /// objects and carry the names a program imports, but linking them
+    /// means writing an import address table, which is a later step.
+    pub is_import: bool,
+}
+
+/// An archive's members, in the order the file gives them.
+#[derive(Debug)]
+pub struct Archive<'a> {
+    pub name: String,
+    pub members: Vec<Member<'a>>,
+}
+
+impl<'a> Archive<'a> {
+    /// Reads the container. `bytes` is the whole file.
+    pub fn parse(name: &str, bytes: &'a [u8]) -> Result<Archive<'a>, ArchiveError> {
+        let malformed = |offset| ArchiveError::MalformedHeader { name: name.to_owned(), offset };
+        if !is_archive(bytes) {
+            return Err(malformed(0));
+        }
+        let mut pos = THIN_MAGIC.len();
+        let mut strtab: &'a [u8] = &[];
+        // Names are resolved after the walk: MSVC puts the `//` table first,
+        // but a member may reference it before or after, and an archiver
+        // that writes it later should still be readable.
+        let mut raw: Vec<(&'a [u8], &'a [u8])> = Vec::new();
+
+        while pos + HEADER_SIZE <= bytes.len() {
+            let header = &bytes[pos..pos + HEADER_SIZE];
+            if &header[58..60] != b"`\n" {
+                return Err(malformed(pos));
+            }
+            let size = match decimal(&header[48..58]) {
+                Some(size) => size,
+                None => return Err(malformed(pos)),
+            };
+            let end = pos + HEADER_SIZE + size;
+            if end > bytes.len() {
+                return Err(ArchiveError::Truncated { name: name.to_owned(), offset: pos });
+            }
+            let field = header[..16].trim_ascii_end();
+            let data = &bytes[pos + HEADER_SIZE..end];
+            if field.starts_with(b"//") {
+                strtab = data;
+            }
+            raw.push((field, data));
+            // Members begin on an even byte, which an odd-sized one can pad.
+            pos = end + (end & 1);
+        }
+
+        let members = raw
+            .into_iter()
+            .filter_map(|(field, data)| {
+                let name = member_name(field, strtab)?;
+                let (is_object, is_import) = classify(data);
+                Some(Member { name, data, is_object, is_import })
+            })
+            .collect();
+        Ok(Archive { name: name.to_owned(), members })
+    }
+
+    /// The members that are COFF objects, which is what a link may take.
+    pub fn objects(&self) -> impl Iterator<Item = &Member<'a>> {
+        self.members.iter().filter(|m| m.is_object)
+    }
+}
+
+/// The name a member header stores, with MSVC's spellings resolved. None for
+/// a pseudo-member: the symbol index (`/`) and the long-name table (`//`).
+fn member_name<'a>(field: &'a [u8], strtab: &'a [u8]) -> Option<Vec<u8>> {
+    if let Some(rest) = field.strip_prefix(b"/") {
+        if rest.is_empty() {
+            return None;
+        }
+        if !rest.first().is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        // A long name: an offset into the `//` table, where the entry ends
+        // with `/` in an archive written by MSVC and with NUL in one written
+        // by llvm-ar.
+        let offset = decimal(rest)?;
+        let start = strtab.get(offset..)?;
+        let end = start.iter().position(|&b| b == b'/' || b == 0).unwrap_or(start.len());
+        return Some(start[..end].to_vec());
+    }
+    // A short name, space-padded and terminated with `/`.
+    let end = field.iter().position(|&b| b == b'/').unwrap_or(field.len());
+    Some(field[..end].to_vec())
+}
+
+/// Whether a member's bytes are a COFF object, an import library's stub, or
+/// something else a link does not take (a directive, an embedded path).
+fn classify(data: &[u8]) -> (bool, bool) {
+    // A linker directive member holds text, not a file: MSVC spells the two
+    // kinds `/DEFAULTLIB:"..."` and `/LINKER ...`.
+    if data.starts_with(b"/DEFAULTLIB") || data.starts_with(b"/LINKER") {
+        return (false, false);
+    }
+    // An import library's member is recognised by the field where an object
+    // file keeps its section count, which is what Microsoft's tools and
+    // LLVM's reader look at. The `IMAGE_FILE_LIBRARY` characteristic is not
+    // dependable: `kernel32.lib` sets it on none of its members.
+    if crate::import::is_import_member(data) {
+        return (false, true);
+    }
+    if data.len() < std::mem::size_of::<FileHeader>() {
+        return (false, false);
+    }
+    let header = record_from_bytes::<FileHeader>(data);
+    if !matches!(
+        header.machine.get(),
+        crate::consts::IMAGE_FILE_MACHINE_AMD64
+            | crate::consts::IMAGE_FILE_MACHINE_I386
+            | crate::consts::IMAGE_FILE_MACHINE_ARM64
+    ) {
+        // Not a COFF file at all, or a machine this linker does not link.
+        // Reading text as a file header invents a machine number; a real
+        // member of a supported machine goes on to `reader::parse`, which
+        // reports anything wrong inside it.
+        return (false, false);
+    }
+    if header.characteristics.get() & IMAGE_FILE_LIBRARY != 0 {
+        // A member that declares itself a library stub but does not carry
+        // the import member's shape: named as an import, not placed.
+        return (false, true);
+    }
+    (true, false)
+}
+
+/// Reads the decimal digits of a header field. The fields are space-padded
+/// on either side, so the digits need not start at the field's beginning --
+/// reading them as if they did turns a right-aligned size into zero and
+/// quietly drops every member of a real archive.
+fn decimal(field: &[u8]) -> Option<usize> {
+    let digits = field
+        .iter()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take_while(|b| b.is_ascii_digit())
+        .map(|&b| b - b'0');
+    let mut value: usize = 0;
+    for digit in digits {
+        value = value.checked_mul(10)?.checked_add(digit as usize)?;
+    }
+    Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mold_common::bytes::display;
+
+    /// Builds an archive in memory the way an archiver writes one, so the
+    /// reader is tested against the layout rather than against a file that
+    /// happens to exist on this machine.
+    fn member(name: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut header = [b' '; HEADER_SIZE];
+        header[..name.len()].copy_from_slice(name);
+        let size = data.len().to_string();
+        header[48..48 + size.len()].copy_from_slice(size.as_bytes());
+        header[58..60].copy_from_slice(b"`\n");
+        out.extend_from_slice(&header);
+        out.extend_from_slice(data);
+        if data.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    /// A COFF file header for AMD64, enough for the classifier.
+    fn object_header(library: bool) -> Vec<u8> {
+        let mut bytes = vec![0u8; 20];
+        bytes[..2].copy_from_slice(&0x8664u16.to_le_bytes());
+        if library {
+            // An import member's shape: the field that holds an object's
+            // section count holds 0xffff.
+            bytes[2..4].copy_from_slice(&crate::coff::IMAGE_LIBRARY_MEMBER_SECTIONS.to_le_bytes());
+        } else {
+            bytes[2..4].copy_from_slice(&1u16.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn archive(parts: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut out = Vec::from(b"!<arch>\n".as_slice());
+        for (name, data) in parts {
+            out.extend_from_slice(&member(name, data));
+        }
+        out
+    }
+
+    #[test]
+    fn short_names_lose_their_terminator() {
+        let bytes = archive(&[
+            (b"/", b"not the index we read"),
+            (b"entry.obj/", &object_header(false)),
+            (b"//", b"a-long-name.obj/\0"),
+        ]);
+        let a = Archive::parse("t.lib", &bytes).unwrap();
+        let names: Vec<String> =
+            a.members.iter().map(|m| String::from_utf8_lossy(&m.name).into_owned()).collect();
+        assert_eq!(names, ["entry.obj"]);
+        assert!(a.members[0].is_object);
+        assert_eq!(a.objects().count(), 1);
+    }
+
+    #[test]
+    fn long_names_come_from_the_string_table() {
+        // Written the MSVC way: the table holds entries separated by `/`.
+        let msvc = archive(&[
+            (b"//", b"a-quite-long-member-name.obj/entry.obj/"),
+            (b"/0", &object_header(false)),
+            (b"/29", &object_header(false)),
+        ]);
+        let a = Archive::parse("t.lib", &msvc).unwrap();
+        let names: Vec<String> =
+            a.members.iter().map(|m| String::from_utf8_lossy(&m.name).into_owned()).collect();
+        assert_eq!(names, ["a-quite-long-member-name.obj", "entry.obj"]);
+
+        // Written the llvm-ar way: the same table with NUL terminators.
+        let llvm =
+            archive(&[(b"//", b"a-quite-long-member-name.obj\0"), (b"/0", &object_header(false))]);
+        let a = Archive::parse("t.lib", &llvm).unwrap();
+        assert_eq!(a.members.len(), 1);
+        assert_eq!(display(&a.members[0].name), "a-quite-long-member-name.obj");
+    }
+
+    #[test]
+    fn a_right_aligned_size_is_still_a_size() {
+        // `lib.exe` pads the size field on the left. Reading the field as if
+        // its digits came first turns every such member into an empty one
+        // and loses all the definitions it holds.
+        let mut bytes = Vec::from(b"!<arch>\n".as_slice());
+        let mut header = [b' '; HEADER_SIZE];
+        header[..10].copy_from_slice(b"entry.obj/");
+        header[48..58].copy_from_slice(b"        20");
+        header[58..60].copy_from_slice(b"`\n");
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(&object_header(false));
+        let a = Archive::parse("t.lib", &bytes).unwrap();
+        assert_eq!(a.members.len(), 1);
+        assert_eq!(a.members[0].data.len(), 20);
+        assert!(a.members[0].is_object);
+    }
+
+    #[test]
+    fn library_stubs_are_named_as_imports_not_objects() {
+        let bytes = archive(&[
+            (b"foo.obj/", &object_header(false)),
+            (b"bar.obj/", &object_header(true)),
+            (b"defaults/", b"/DEFAULTLIB:\"msvcrt\""),
+        ]);
+        let a = Archive::parse("t.lib", &bytes).unwrap();
+        assert_eq!(a.members.len(), 3);
+        assert_eq!(a.objects().count(), 1);
+        assert_eq!(a.members.iter().filter(|m| m.is_import).count(), 1);
+        // A directive member is neither: it names no bytes to place.
+        assert!(!a.members[2].is_object && !a.members[2].is_import);
+        assert_eq!(display(&a.members[2].name), "defaults");
+    }
+
+    #[test]
+    fn a_library_characteristic_also_names_a_stub() {
+        // Older and third-party archivers set IMAGE_FILE_LIBRARY on the
+        // member's file header without the import member's shape. Such a
+        // member is a stub to be named, not code to be placed.
+        let mut header = object_header(false);
+        header[18..20].copy_from_slice(&IMAGE_FILE_LIBRARY.to_le_bytes());
+        let bytes = archive(&[(b"foo.obj/", &header)]);
+        let a = Archive::parse("t.lib", &bytes).unwrap();
+        assert_eq!(a.members.len(), 1);
+        assert!(!a.members[0].is_object);
+        assert!(a.members[0].is_import);
+    }
+
+    #[test]
+    fn a_member_asking_for_more_than_the_file_has_is_refused() {
+        // The size field claims 4000 bytes; only 20 are there.
+        let bytes = archive(&[(b"entry.obj/", &object_header(false))]);
+        let mut broken = bytes.clone();
+        broken[8 + 48..8 + 58].copy_from_slice(b"      4000");
+        let err = Archive::parse("t.lib", &broken).expect_err("a truncated member");
+        assert!(matches!(err, ArchiveError::Truncated { offset: 8, .. }), "{err}");
+        assert!(err.to_string().contains("t.lib"), "{err}");
+
+        // The two-byte terminator is what marks a header as a header.
+        let mut junk = Vec::from(b"!<arch>\n".as_slice());
+        junk.extend_from_slice(&[b' '; HEADER_SIZE]);
+        let err = Archive::parse("t.lib", &junk).expect_err("a header without a terminator");
+        assert!(matches!(err, ArchiveError::MalformedHeader { .. }), "{err}");
+    }
+
+    #[test]
+    fn an_odd_sized_member_pads_to_the_next_even_byte() {
+        let bytes = archive(&[(b"a/", &[b'x'; 7]), (b"b/", &object_header(false))]);
+        let a = Archive::parse("t.lib", &bytes).unwrap();
+        let names: Vec<String> =
+            a.members.iter().map(|m| String::from_utf8_lossy(&m.name).into_owned()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(a.members[0].data.len(), 7);
+    }
+}
