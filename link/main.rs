@@ -1,0 +1,545 @@
+//! `mold-link`: mold's COFF/PE linker on the command line.
+//!
+//! It speaks the `link.exe` spelling of the options stage 1 needs --
+//! `/MACHINE:X64`, `/SUBSYSTEM:CONSOLE`, `/ENTRY:<symbol>`, `/NODEFAULTLIB`,
+//! `/FIXED`, `/OUT:<file>` and the object files named after them -- so a
+//! build system can switch to it by naming a different linker. An option
+//! that is not implemented is refused by name with the stage that will
+//! implement it, rather than quietly ignored: a linker that accepts more
+//! than it can do produces images that fail at run time, not link time.
+//!
+//! The pipeline is the one the ELF and Mach-O linkers use, in the same
+//! order: read and parse the inputs, resolve names, place the sections,
+//! then apply relocations and write the image. Stage 1 does the first, the
+//! last of these, and just enough of the second and third to link two
+//! objects and run the result, single-threaded and measured before being
+//! made parallel.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use mold_coff::coff::*;
+use mold_coff::{reader, relocate, writer};
+use mold_common::bits::align_to;
+use mold_common::fatal;
+use mold_common::mapped_file::MappedFile;
+use mold_common::output_file::OutputFile;
+
+/// The options stage 1 understands.
+#[derive(Debug)]
+struct Args {
+    output: PathBuf,
+    entry: Option<String>,
+    subsystem: u16,
+    is_fixed: bool,
+    inputs: Vec<PathBuf>,
+}
+
+/// One input object, with the name to quote in diagnostics.
+struct Input<'a> {
+    name: String,
+    object: reader::Object<'a>,
+}
+
+/// A link in progress: the input objects, the output sections taking their
+/// contents, and where each input section came to rest.
+struct Link<'a> {
+    inputs: Vec<Input<'a>>,
+    sections: Vec<writer::OutputSection>,
+    /// `placed[object][section]` is the output section the input section was
+    /// appended to and its offset there, or None when the section holds no
+    /// bytes (.bss and the empty .data an assembler emits).
+    placed: Vec<Vec<Option<(usize, usize)>>>,
+    uninitialized_data: u32,
+}
+
+fn main() {
+    mold_common::error::install_panic_hook();
+    let args = match parse_args(std::env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(err) => fatal!("{err}"),
+    };
+    let inputs = read_inputs(&args.inputs);
+    let mut link = layout(inputs);
+    let definitions = collect_definitions(&link);
+    let entry = entry_ref(&link, args.entry.as_deref().unwrap_or_default());
+
+    let options = writer::Options {
+        machine: IMAGE_FILE_MACHINE_AMD64,
+        entry,
+        subsystem: args.subsystem,
+        is_fixed: args.is_fixed,
+        uninitialized_data: link.uninitialized_data,
+        image_base: DEFAULT_IMAGE_BASE,
+        section_alignment: DEFAULT_SECTION_ALIGNMENT,
+        file_alignment: DEFAULT_FILE_ALIGNMENT,
+    };
+    let mut sections = std::mem::take(&mut link.sections);
+
+    // Place, relocate, write. A relocation is a distance between addresses
+    // the placement fixes, so the sites can only be computed in between.
+    let placement = match writer::place(&options, &mut sections) {
+        Ok(placement) => placement,
+        Err(err) => fatal!("mold-link: {err}"),
+    };
+    apply_relocations(&link, &definitions, &mut sections);
+    let image = writer::write(&options, &placement, &sections);
+
+    // The image is complete before anything is written, and
+    // OutputFile renames a temporary into place, so a failed link leaves
+    // the previous output alone.
+    let mut out = OutputFile::open(&args.output, image.len() as u64, 0o755, false, false);
+    out.buf().copy_from_slice(&image);
+    out.close();
+}
+
+/// Reads `link.exe`-style options. Names are case-insensitive, as in the
+/// original, and an option's argument follows a `:`; an option given
+/// without one is an error rather than a guess at the next word. A problem
+/// comes back as the message to print, so these checks are testable without
+/// exiting the process, and the driver decides how loudly to report them.
+fn parse_args<I>(args: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut a = Args {
+        output: PathBuf::new(),
+        entry: None,
+        subsystem: IMAGE_SUBSYSTEM_WINDOWS_CUI,
+        is_fixed: false,
+        inputs: Vec::new(),
+    };
+
+    for arg in args {
+        let text = match arg.into_string() {
+            Ok(text) => text,
+            Err(arg) => {
+                return Err(format!(
+                    "mold-link: {}: stage 1 takes arguments that are valid text",
+                    arg.to_string_lossy()
+                ));
+            }
+        };
+        if let Some(file) = text.strip_prefix('@') {
+            return Err(format!(
+                "mold-link: @{file}: response files are read in stage 3, with Cargo support"
+            ));
+        }
+        let Some(rest) = text.strip_prefix('/').or_else(|| text.strip_prefix('-')) else {
+            a.inputs.push(PathBuf::from(&text));
+            continue;
+        };
+
+        let (name, value) = match rest.split_once(':') {
+            Some((name, value)) => (name, Some(value)),
+            None => (rest, None),
+        };
+        let name = name.to_ascii_uppercase();
+        let need = || match value {
+            Some(value) => Ok(value),
+            None => Err(format!("mold-link: /{name}: an argument is required")),
+        };
+
+        match name.as_str() {
+            "OUT" => a.output = PathBuf::from(need()?),
+            "ENTRY" => a.entry = Some(need()?.to_owned()),
+            "MACHINE" => match need()?.to_ascii_uppercase().as_str() {
+                // X64 is what the option says; AMD64 is what the format
+                // calls the same thing.
+                "X64" | "AMD64" => {}
+                other => {
+                    return Err(format!("mold-link: /MACHINE:{other}: only X64 images are linked"));
+                }
+            },
+            "SUBSYSTEM" => {
+                a.subsystem = match need()?.to_ascii_uppercase().as_str() {
+                    "CONSOLE" => IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                    "WINDOWS" => IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    other => {
+                        return Err(format!(
+                            "mold-link: /SUBSYSTEM:{other}: only CONSOLE and WINDOWS are supported"
+                        ));
+                    }
+                };
+            }
+            // Stage 1 reads no libraries at all, which is what this option
+            // asks of a linker.
+            "NODEFAULTLIB" => {}
+            // `/FIXED` alone fixes the base. `/FIXED:NO` asks for ASLR,
+            // which stage 1 cannot write yet, so it is kept as false and
+            // the check below says so rather than silently fixing the base.
+            "FIXED" => {
+                let yes_or_no = value.map(str::to_ascii_uppercase);
+                a.is_fixed = match yes_or_no.as_deref() {
+                    None | Some("YES") => true,
+                    Some("NO") => false,
+                    Some(other) => {
+                        return Err(format!("mold-link: /FIXED:{other}: YES or NO only"));
+                    }
+                };
+            }
+            "NOLOGO" => {}
+            other => {
+                return Err(format!("mold-link: /{other}: this option is not supported yet"));
+            }
+        }
+    }
+
+    if a.output.as_os_str().is_empty() {
+        return Err("mold-link: /OUT:<file> is required".to_owned());
+    }
+    if a.inputs.is_empty() {
+        return Err("mold-link: no input files".to_owned());
+    }
+    if a.entry.is_none() {
+        return Err(
+            "mold-link: /ENTRY:<symbol> is required: stage 1 has no CRT to supply an entry"
+                .to_owned(),
+        );
+    }
+    if !a.is_fixed {
+        return Err(
+            "mold-link: ASLR and base relocations come in stage 2; pass /FIXED for now".to_owned()
+        );
+    }
+    Ok(a)
+}
+
+/// Opens and parses each input. `reader::parse` tells an object file from
+/// an image by what is in it, not by its name, so a misnamed input is still
+/// read correctly.
+fn read_inputs(paths: &[PathBuf]) -> Vec<Input<'static>> {
+    let mut inputs = Vec::new();
+    for path in paths {
+        let name = path.display().to_string();
+        let Some(mf) = MappedFile::open(path) else {
+            fatal!("mold-link: cannot open {name}");
+        };
+        if mf.data().starts_with(b"!<arch>") {
+            fatal!(
+                "mold-link: {name}: an archive; import libraries and .lib files are read in \
+                 stage 2"
+            );
+        }
+        match reader::parse(&name, mf.data()) {
+            Ok(object) => inputs.push(Input { name, object }),
+            Err(err) => fatal!("{err}"),
+        }
+    }
+    inputs
+}
+
+/// Appends each input section to the output section of the same name, in
+/// the order the command line gives.
+fn layout<'a>(inputs: Vec<Input<'a>>) -> Link<'a> {
+    let mut link = Link { inputs, sections: Vec::new(), placed: Vec::new(), uninitialized_data: 0 };
+
+    for input in &link.inputs {
+        let mut row = Vec::new();
+        for sec in &input.object.sections {
+            let ch = sec.record.characteristics.get();
+            let label = format!("{}({})", input.name, display(sec.name));
+
+            if ch & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0 {
+                link.uninitialized_data =
+                    link.uninitialized_data.saturating_add(sec.record.virtual_size.get());
+                row.push(None);
+                continue;
+            }
+            if sec.contents.is_empty() {
+                row.push(None);
+                continue;
+            }
+
+            let gi = match link.sections.iter().position(|s| s.name == sec.name) {
+                Some(gi) => gi,
+                None => {
+                    // The alignment bits of a section header describe a
+                    // chunk inside an object; an image's sections are
+                    // aligned by SectionAlignment, so they are not carried
+                    // over.
+                    let ch = ch & !IMAGE_SCN_ALIGN_MASK;
+                    link.sections.push(writer::OutputSection::new(sec.name.to_vec(), ch));
+                    link.sections.len() - 1
+                }
+            };
+            let group = &mut link.sections[gi];
+            let kind = ch & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_CNT_INITIALIZED_DATA);
+            let have =
+                group.characteristics & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_CNT_INITIALIZED_DATA);
+            if have != kind {
+                fatal!(
+                    "{label}: a section of this name is already {}, so it cannot hold {}",
+                    if have & IMAGE_SCN_CNT_CODE != 0 { "code" } else { "data" },
+                    if kind & IMAGE_SCN_CNT_CODE != 0 { "code" } else { "data" }
+                );
+            }
+            // Code is kept 16-byte aligned as the format's default asks;
+            // what the object itself specifies wins if it asks for more.
+            let align = sec.alignment().max(if kind & IMAGE_SCN_CNT_CODE != 0 { 16 } else { 1 });
+            let offset = align_to(group.contents.len() as u64, align as u64) as usize;
+            group.contents.resize(offset, if kind & IMAGE_SCN_CNT_CODE != 0 { 0xcc } else { 0 });
+            group.contents.extend_from_slice(sec.contents);
+            group.characteristics |= ch & !IMAGE_SCN_ALIGN_MASK;
+            row.push(Some((gi, offset)));
+        }
+        link.placed.push(row);
+    }
+    link
+}
+
+/// Stage 1D applies relocations. A symbol that no input defines is reported
+/// with the file that asked for it, because "undefined symbol" without the
+/// asker sends the user looking in the wrong place.
+fn apply_relocations<'a>(
+    link: &Link<'a>,
+    definitions: &HashMap<&'a [u8], Definition>,
+    sections: &mut [writer::OutputSection],
+) {
+    let mut sites = Vec::new();
+    for (oi, input) in link.inputs.iter().enumerate() {
+        for (si, sec) in input.object.sections.iter().enumerate() {
+            let Some(Some((gi, base))) = link.placed[oi].get(si).copied() else { continue };
+            let base = base as u32;
+            for reloc in sec.relocations {
+                // The record index counts auxiliary records, which the
+                // reader folded into their symbol.
+                let Some(sym) = input.object.symbol_at(reloc.symbol_table_index.get() as usize)
+                else {
+                    fatal!(
+                        "{}({}): the relocation at {:#x} names auxiliary record {}",
+                        input.name,
+                        display(sec.name),
+                        reloc.virtual_address.get(),
+                        reloc.symbol_table_index.get()
+                    );
+                };
+                let target = match definition_of(link, definitions, oi, sym) {
+                    Some(target) => target,
+                    None => fatal!(
+                        "{}({}): undefined symbol: {}",
+                        input.name,
+                        display(sec.name),
+                        display(sym.name)
+                    ),
+                };
+                sites.push((
+                    relocate::Site {
+                        section: gi,
+                        offset: base + reloc.virtual_address.get(),
+                        kind: reloc.symbol_type.get(),
+                    },
+                    target,
+                ));
+            }
+        }
+    }
+
+    if let Err(err) = relocate::apply(sections, &sites) {
+        fatal!("mold-link: {err}");
+    }
+}
+
+/// Where a symbol referenced by a relocation lives: in its own object, or
+/// in whichever object defines the name.
+fn definition_of<'a>(
+    link: &Link<'a>,
+    definitions: &HashMap<&'a [u8], Definition>,
+    object: usize,
+    sym: &reader::Symbol<'_>,
+) -> Option<relocate::Target> {
+    if reader::is_defined(sym) {
+        let sec = sym.record.section_number.get();
+        let Some((gi, offset)) = link.placed[object].get(sec as usize - 1).copied().flatten()
+        else {
+            fatal!(
+                "mold-link: a relocation refers to {}, which is defined in a section that holds \
+                 no bytes",
+                display(sym.name)
+            );
+        };
+        return Some(relocate::Target {
+            section: gi,
+            offset: offset as u32 + sym.record.value.get(),
+        });
+    }
+    definitions.get(sym.name).map(|d| relocate::Target { section: d.section, offset: d.offset })
+}
+
+/// A name another object can be pointed at: where it came to rest, and who
+/// defined it, so a clash can name both files.
+#[derive(Clone, Copy, Debug)]
+struct Definition {
+    section: usize,
+    offset: u32,
+    file: usize,
+}
+
+/// The external symbols the inputs define. Only names count: the section
+/// definitions an assembler emits (`.text`, `.data`, `.bss`) are static and
+/// are not in the namespace objects link against.
+fn collect_definitions<'a>(link: &Link<'a>) -> HashMap<&'a [u8], Definition> {
+    let mut definitions = HashMap::new();
+    for (oi, input) in link.inputs.iter().enumerate() {
+        for sym in &input.object.symbols {
+            if sym.record.storage_class != IMAGE_SYM_CLASS_EXTERNAL || !reader::is_defined(sym) {
+                continue;
+            }
+            let sec = sym.record.section_number.get();
+            if sec < 1 {
+                continue;
+            }
+            let Some(Some((gi, offset))) = link.placed[oi].get(sec as usize - 1).copied() else {
+                continue;
+            };
+            let definition = Definition {
+                section: gi,
+                offset: offset as u32 + sym.record.value.get(),
+                file: oi,
+            };
+            if let Some(previous) = definitions.insert(sym.name, definition) {
+                fatal!(
+                    "mold-link: {}: {} is defined by both {} and {}",
+                    input.name,
+                    display(sym.name),
+                    link.inputs[previous.file].name,
+                    input.name
+                );
+            }
+        }
+    }
+    definitions
+}
+
+/// The entry symbol, in the form the writer needs: which output section it
+/// is in and how far into it. The section's RVA is the writer's to assign.
+fn entry_ref(link: &Link<'_>, entry: &str) -> writer::EntryRef {
+    for (oi, input) in link.inputs.iter().enumerate() {
+        for sym in &input.object.symbols {
+            if sym.name != entry.as_bytes() || !reader::is_defined(sym) {
+                continue;
+            }
+            let sec = sym.record.section_number.get();
+            if sec < 1 {
+                continue;
+            }
+            let Some(Some((gi, offset))) = link.placed[oi].get(sec as usize - 1).copied() else {
+                fatal!(
+                    "mold-link: /ENTRY:{entry}: {} defines it in a section that holds no bytes",
+                    input.name
+                );
+            };
+            return writer::EntryRef {
+                section: gi,
+                offset: offset as u32 + sym.record.value.get(),
+            };
+        }
+    }
+    fatal!(
+        "mold-link: /ENTRY:{entry}: no input object defines it (stage 1 reads no libraries, so \
+         there is no CRT entry symbol either)"
+    );
+}
+
+fn display(name: &[u8]) -> std::borrow::Cow<'_, str> {
+    mold_common::bytes::display(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        parse_args(args.iter().map(OsString::from))
+    }
+
+    const FULL: &[&str] = &[
+        "/MACHINE:X64",
+        "/SUBSYSTEM:CONSOLE",
+        "/ENTRY:answer",
+        "/NODEFAULTLIB",
+        "/FIXED",
+        "/OUT:a.exe",
+        "a.obj",
+        "b.obj",
+    ];
+
+    #[test]
+    fn stage1_options_are_read() {
+        let a = parse(FULL).unwrap();
+        assert_eq!(a.output, PathBuf::from("a.exe"));
+        assert_eq!(a.entry.as_deref(), Some("answer"));
+        assert_eq!(a.subsystem, IMAGE_SUBSYSTEM_WINDOWS_CUI);
+        assert!(a.is_fixed);
+        assert_eq!(a.inputs, [PathBuf::from("a.obj"), PathBuf::from("b.obj")]);
+
+        // `-` is accepted for `/`, as link.exe and lld-link both allow, and
+        // the GUI subsystem is spelled WINDOWS.
+        let a = parse(&[
+            "-ENTRY:x",
+            "-MACHINE:x64",
+            "-SUBSYSTEM:windows",
+            "-FIXED",
+            "-OUT:x.exe",
+            "x.obj",
+        ])
+        .unwrap();
+        assert_eq!(a.entry.as_deref(), Some("x"));
+        assert_eq!(a.subsystem, IMAGE_SUBSYSTEM_WINDOWS_GUI);
+    }
+
+    #[test]
+    fn fixed_no_is_not_fixed() {
+        // /FIXED:NO asks for a relocatable image, which stage 1 says it
+        // cannot write instead of quietly fixing the base.
+        let err = parse(&[
+            "/MACHINE:X64",
+            "/SUBSYSTEM:CONSOLE",
+            "/ENTRY:answer",
+            "/NODEFAULTLIB",
+            "/FIXED:NO",
+            "/OUT:a.exe",
+            "a.obj",
+        ])
+        .expect_err("/FIXED:NO was taken as /FIXED");
+        assert!(err.contains("ASLR"), "{err}");
+
+        let a = parse(&["/FIXED:YES", "/ENTRY:a", "/OUT:x.exe", "x.obj"]).unwrap();
+        assert!(a.is_fixed);
+        let err = parse(&["/FIXED:MAYBE", "/ENTRY:a", "/OUT:x.exe", "x.obj"])
+            .expect_err("an unset value was accepted");
+        assert!(err.contains("YES or NO only"), "{err}");
+    }
+
+    #[test]
+    fn what_stage1_cannot_do_is_named() {
+        let err = parse(&["/DEFAULTLIB:foo.lib", "/OUT:a.exe", "a.obj"]).unwrap_err();
+        assert!(err.contains("/DEFAULTLIB"), "{err}");
+        assert!(err.contains("not supported yet"), "{err}");
+
+        let err = parse(&["@response.rsp", "/OUT:a.exe", "a.obj"]).unwrap_err();
+        assert!(err.contains("stage 3"), "{err}");
+
+        let err = parse(&["/MACHINE:ARM64", "/OUT:a.exe", "a.obj"]).unwrap_err();
+        assert!(err.contains("only X64"), "{err}");
+
+        let err = parse(&["/SUBSYSTEM:POSIX", "/OUT:a.exe", "a.obj"]).unwrap_err();
+        assert!(err.contains("CONSOLE and WINDOWS"), "{err}");
+
+        let err = parse(&["/ENTRY:answer", "/FIXED", "/OUT:a.exe"]).unwrap_err();
+        assert!(err.contains("no input files"), "{err}");
+
+        let err = parse(&["a.obj"]).unwrap_err();
+        assert!(err.contains("/OUT:<file> is required"), "{err}");
+
+        let err = parse(&["/FIXED", "/OUT:a.exe", "a.obj"]).unwrap_err();
+        assert!(err.contains("/ENTRY:<symbol> is required"), "{err}");
+
+        let err = parse(&["/ENTRY:answer", "/OUT:a.exe", "a.obj"]).unwrap_err();
+        assert!(err.contains("/FIXED"), "{err}");
+
+        let err = parse(&["/OUT", "/ENTRY:answer", "/FIXED", "a.obj"]).unwrap_err();
+        assert!(err.contains("an argument is required"), "{err}");
+    }
+}

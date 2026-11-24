@@ -36,15 +36,24 @@ pub fn clean_path(path: &std::path::Path) -> std::path::PathBuf {
 mod tests {
     use super::*;
 
+    /// mold hands `clean_path`'s result to the file system and to log
+    /// messages, so it renders in the host's separators: `a/c` on Unix,
+    /// `a\c` on Windows. The expectations are spelled the way the host
+    /// spells them, which keeps what the function is for - the lexical
+    /// removal of `.` and `..` - under test on every host.
+    fn host(path: &str) -> String {
+        path.replace('/', std::path::MAIN_SEPARATOR_STR)
+    }
+
     #[test]
     fn clean_paths() {
-        assert_eq!(path_clean("a/./b/../c"), "a/c");
-        assert_eq!(path_clean("/a/../.."), "/");
-        assert_eq!(path_clean("../a"), "../a");
-        assert_eq!(path_clean("../../a/b"), "../../a/b");
-        assert_eq!(path_clean("a/../../b"), "../b");
-        assert_eq!(path_clean("a/b/../../../c"), "../c");
+        assert_eq!(path_clean("a/./b/../c"), host("a/c"));
+        assert_eq!(path_clean("/a/../.."), host("/"));
+        assert_eq!(path_clean("../a"), host("../a"));
+        assert_eq!(path_clean("../../a/b"), host("../../a/b"));
+        assert_eq!(path_clean("a/../../b"), host("../b"));
+        assert_eq!(path_clean("a/b/../../../c"), host("../c"));
         assert_eq!(path_clean(".."), "..");
-        assert_eq!(path_clean("/.."), "/");
+        assert_eq!(path_clean("/.."), host("/"));
     }
 }

@@ -23,7 +23,15 @@ fn main() {
     // to the same machine code for several targets. Identical Code Folding
     // merges them, which roughly halves the text of a release build. GNU ld
     // doesn't support it, so we pass the option only if the linker takes it.
-    if env::var("PROFILE").unwrap() == "release" && link_succeeds("-Wl,--icf=all") {
+    //
+    // For an MSVC target nothing is added: rustc already asks link.exe for
+    // /OPT:REF,ICF in a release build, and the GNU spelling there is only
+    // accepted enough to be ignored with a warning (LNK4044), which makes
+    // every Windows build of mold noisier than it needs to be.
+    if env::var("PROFILE").unwrap() == "release"
+        && env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default() != "msvc"
+        && link_succeeds("-Wl,--icf=all")
+    {
         println!("cargo:rustc-link-arg-bins=-Wl,--icf=all");
     }
 }

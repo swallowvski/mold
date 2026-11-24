@@ -292,6 +292,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mold-coff"
+version = "3.0.0"
+dependencies = [
+ "mold-common",
+]
+
+[[package]]
 name = "mold-common"
 version = "3.0.0"
 dependencies = [
@@ -467,6 +474,14 @@ name = "mold-elf-x86_64"
 version = "3.0.0"
 dependencies = [
  "mold-elf",
+]
+
+[[package]]
+name = "mold-link"
+version = "3.0.0"
+dependencies = [
+ "mold-coff",
+ "mold-common",
 ]
 
 [[package]]

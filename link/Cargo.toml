@@ -1,0 +1,17 @@
+[package]
+name = "mold-link"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The command-line entry point of mold's COFF/PE linker"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "mold-link"
+path = "main.rs"
+
+[dependencies]
+mold-coff.workspace = true
+mold-common.workspace = true

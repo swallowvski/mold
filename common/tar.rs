@@ -1,9 +1,9 @@
 //! This file contains functions to create a tar file.
 
+use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
-
-use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 use crate::bits::align_to;
@@ -57,7 +57,16 @@ fn encode_path(basedir: &OsStr, path: &Path) -> Vec<u8> {
     name.push("/");
     name.push(path);
     let path = clean_path(Path::new(&name));
-    let bytes = path.as_os_str().as_encoded_bytes();
+    // tar names its entries with `/` whatever the host, so a Windows path's
+    // separators must not reach the archive. `\` is never part of a Windows
+    // file name, so swapping it is safe there; on Unix it is an ordinary
+    // character of a name and is left alone.
+    let bytes: Cow<'_, [u8]> = path.as_os_str().as_encoded_bytes().into();
+    let bytes: Cow<'_, [u8]> = if cfg!(windows) {
+        Cow::Owned(bytes.iter().map(|&b| if b == b'\\' { b'/' } else { b }).collect())
+    } else {
+        bytes
+    };
     let len = b" path=\n".len() + bytes.len();
     let total = len + len.to_string().len();
     let total = len + total.to_string().len();
@@ -68,11 +77,11 @@ fn encode_path(basedir: &OsStr, path: &Path) -> Vec<u8> {
     // don't declare it for every file because GNU tar doesn't know the
     // keyword and prints a warning for each occurrence.
     let mut out = Vec::new();
-    if path.to_str().is_none() {
+    if std::str::from_utf8(&bytes).is_err() {
         out.extend_from_slice(b"21 hdrcharset=BINARY\n");
     }
     out.extend_from_slice(format!("{total} path=").as_bytes());
-    out.extend_from_slice(bytes);
+    out.extend_from_slice(&bytes);
     out.push(b'\n');
     out
 }
@@ -105,5 +114,31 @@ impl TarWriter {
         let pos = self.out.stream_position()?;
         self.out.seek(SeekFrom::Start(align_to(pos, BLOCK_SIZE)))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An entry's name is a POSIX path on every host. Before `encode_path`
+    /// swapped separators, a host that spells paths with `\` wrote them into
+    /// the .repro archive too, and no tar reader could name the entry.
+    #[test]
+    fn entry_paths_use_posix_separators() {
+        let joined = Path::new("sub").join("x.obj");
+        let text = String::from_utf8(encode_path(OsStr::new("out.repro"), &joined)).unwrap();
+        assert!(text.ends_with(" path=out.repro/sub/x.obj\n"), "{text}");
+
+        // `.` and `..` are resolved lexically, as in the host's view of the
+        // same path.
+        let nested = Path::new("sub").join(".").join("..").join("lib").join("b.obj");
+        let text = String::from_utf8(encode_path(OsStr::new("out.repro"), &nested)).unwrap();
+        assert!(text.ends_with(" path=out.repro/lib/b.obj\n"), "{text}");
+
+        // The PAX record starts with the length of the record itself,
+        // digits included.
+        let count: usize = text.split(' ').next().unwrap().parse().unwrap();
+        assert_eq!(count, text.len());
     }
 }
