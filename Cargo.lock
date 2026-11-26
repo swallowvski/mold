@@ -295,6 +295,7 @@ dependencies = [
 name = "mold-coff"
 version = "3.0.0"
 dependencies = [
+ "blake3",
  "mold-common",
 ]
 

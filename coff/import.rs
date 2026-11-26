@@ -172,6 +172,9 @@ pub struct Plan {
     /// program that asks for `__imp_Sleep` is given the address of this
     /// slot, and the loader writes the function's address into the slot.
     pub slots: Vec<(Vec<u8>, usize)>,
+    /// Where the import address tables lie within the block, as one range:
+    /// the image's IMAGE_DIRECTORY_ENTRY_IMPORT names exactly this.
+    pub iat: (usize, usize),
 }
 
 /// An import directory entry, twenty bytes, and the same for the null that
@@ -201,13 +204,29 @@ pub fn plan(dlls: &[Dll]) -> Plan {
         entries: Vec<(usize, usize, usize)>, // lookup slot, address slot, hint/name
     }
     let mut at = (dlls.len() + 1) * DESCRIPTOR_SIZE;
+
+    // The tables first, and the address tables of every DLL next to each
+    // other: the image's `IMAGE_DIRECTORY_ENTRY_IMPORT` names one range that
+    // covers the import address table, and a range that skipped over the DLL
+    // names and hint/name entries would name more than the loader writes.
+    let mut ilts = Vec::new();
+    for dll in dlls.iter() {
+        ilts.push(at);
+        at += TABLE_ENTRY_SIZE * (dll.entries.len() + 1);
+    }
+    let iat_start = at;
+    let mut iats = Vec::new();
+    for dll in dlls.iter() {
+        iats.push(at);
+        at += TABLE_ENTRY_SIZE * (dll.entries.len() + 1);
+    }
+    let iat_size = at - iat_start;
+
     let mut placements = Vec::new();
-    for dll in dlls {
-        let descriptor = placements.len() * DESCRIPTOR_SIZE;
-        let ilt = at;
-        at += TABLE_ENTRY_SIZE * (dll.entries.len() + 1);
-        let iat = at;
-        at += TABLE_ENTRY_SIZE * (dll.entries.len() + 1);
+    for (index, dll) in dlls.iter().enumerate() {
+        let descriptor = index * DESCRIPTOR_SIZE;
+        let ilt = ilts[index];
+        let iat = iats[index];
         let name = at;
         at += dll.name.len() + 1;
         at += at & 1;
@@ -253,7 +272,13 @@ pub fn plan(dlls: &[Dll]) -> Plan {
         }
     }
 
-    Plan { bytes, fixups, directory_size: (dlls.len() + 1) * DESCRIPTOR_SIZE, slots }
+    Plan {
+        bytes,
+        fixups,
+        directory_size: (dlls.len() + 1) * DESCRIPTOR_SIZE,
+        slots,
+        iat: (iat_start, iat_size),
+    }
 }
 
 #[cfg(test)]

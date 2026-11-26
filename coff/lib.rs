@@ -12,16 +12,21 @@
 //! Stage 1 covered a link `lld-link` can be checked against: plain AMD64
 //! COFF objects, `.text` sections, cross-object external symbols and
 //! `IMAGE_REL_AMD64_REL32`, and a console PE32+ executable at a fixed base.
-//! Stage 2 adds the inputs a Windows build really names: `.lib` files,
-//! which are archives, read in `archive.rs`. What is still to come --
-//! import libraries and the IAT, COMDAT selection, x64 unwind info, base
-//! relocations and PDB output -- is parsed enough to ignore it without
+//! Stage 2 adds the inputs a Windows build really names: `.lib` files, which
+//! are archives (`archive.rs`), the import libraries among them and the
+//! import address table they imply (`import.rs`), the default libraries an
+//! object or an archive asks for by name, and COMDAT groups, where several
+//! objects carry a copy of the same thing and one is kept (`comdat.rs`).
+//! What is still to come -- weak externals and `/ALTERNATENAME`, x64 unwind
+//! output, base relocations and PDB -- is parsed enough to ignore it without
 //! rejecting it, or refused by name.
 
 pub mod archive;
 pub mod coff;
+pub mod comdat;
 mod consts;
 pub mod import;
+pub mod pdb;
 pub mod reader;
 pub mod relocate;
 pub mod writer;

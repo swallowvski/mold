@@ -65,6 +65,9 @@ pub struct Member<'a> {
     /// The member's own name, long names already resolved.
     pub name: Vec<u8>,
     pub data: &'a [u8],
+    /// Where the member's 60-byte header begins in the file. The symbol index
+    /// names members by exactly this position, so the two can be matched up.
+    pub offset: usize,
     /// False for a member that is not a COFF object: the index members, the
     /// long-name table, a linker directive, or an import library's stub.
     pub is_object: bool,
@@ -79,6 +82,9 @@ pub struct Member<'a> {
 pub struct Archive<'a> {
     pub name: String,
     pub members: Vec<Member<'a>>,
+    /// The member the archiver writes as its symbol table: MSVC names it `/`
+    /// and lists, for every defined name, where the member defining it begins.
+    pub index: Option<&'a [u8]>,
 }
 
 impl<'a> Archive<'a> {
@@ -93,7 +99,8 @@ impl<'a> Archive<'a> {
         // Names are resolved after the walk: MSVC puts the `//` table first,
         // but a member may reference it before or after, and an archiver
         // that writes it later should still be readable.
-        let mut raw: Vec<(&'a [u8], &'a [u8])> = Vec::new();
+        let mut raw: Vec<(&'a [u8], &'a [u8], usize)> = Vec::new();
+        let mut index: Option<&'a [u8]> = None;
 
         while pos + HEADER_SIZE <= bytes.len() {
             let header = &bytes[pos..pos + HEADER_SIZE];
@@ -112,21 +119,67 @@ impl<'a> Archive<'a> {
             let data = &bytes[pos + HEADER_SIZE..end];
             if field.starts_with(b"//") {
                 strtab = data;
+            } else if field == b"/" && index.is_none() {
+                // The first such member is the symbol index. `libcmt.lib` holds
+                // a second one -- measured: the index at 37,117 bytes and another
+                // `/` member at 38,883 -- and taking the last of them read a
+                // nonsense count and left the link to scan every member instead.
+                index = Some(data);
             }
-            raw.push((field, data));
+            raw.push((field, data, pos));
             // Members begin on an even byte, which an odd-sized one can pad.
             pos = end + (end & 1);
         }
 
         let members = raw
             .into_iter()
-            .filter_map(|(field, data)| {
+            .filter_map(|(field, data, offset)| {
                 let name = member_name(field, strtab)?;
                 let (is_object, is_import) = classify(data);
-                Some(Member { name, data, is_object, is_import })
+                Some(Member { name, data, offset, is_object, is_import })
             })
             .collect();
-        Ok(Archive { name: name.to_owned(), members })
+        Ok(Archive { name: name.to_owned(), members, index })
+    }
+
+    /// The archive's own symbol index: a defined name and the position, among
+    /// the members that are COFF objects, of the one that defines it. Every
+    /// `.lib` Microsoft's tools write carries this, and reading it lets a link
+    /// find the member answering a name without opening every member first.
+    /// Names whose member the index points outside the archive, and an archive
+    /// with no index at all, simply produce fewer entries.
+    pub fn symbols(&self) -> Vec<(&'a [u8], usize)> {
+        let Some(index) = self.index else {
+            return Vec::new();
+        };
+        if index.len() < 4 {
+            return Vec::new();
+        }
+        let count = u32::from_be_bytes([index[0], index[1], index[2], index[3]]) as usize;
+        let table = 4 + count.saturating_mul(4);
+        if index.len() < table {
+            return Vec::new();
+        }
+        // The index gives the file offset of each member's header, which is
+        // what `Member::offset` records; translating to the order a link uses
+        // keeps the caller from walking the file again.
+        let heads: Vec<usize> = self.objects().map(|m| m.offset).collect();
+        let mut out = Vec::with_capacity(count);
+        let mut names = &index[table..];
+        for i in 0..count {
+            let at = 4 + i * 4;
+            let rva = u32::from_be_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]])
+                as usize;
+            let Some(end) = names.iter().position(|&byte| byte == 0) else {
+                break;
+            };
+            let name = &names[..end];
+            names = &names[end + 1..];
+            if let Some(position) = heads.iter().position(|&head| head == rva) {
+                out.push((name, position));
+            }
+        }
+        out
     }
 
     /// The members that are COFF objects, which is what a link may take.
@@ -257,6 +310,56 @@ mod tests {
             out.extend_from_slice(&member(name, data));
         }
         out
+    }
+
+    #[test]
+    fn the_symbol_index_names_the_member_that_defines_a_name() {
+        // Written the MSVC way: a count, then one big-endian file offset per
+        // name, then the NUL-terminated names. The offset is where the member's
+        // own header begins. The index is appended last here only so the two
+        // object members keep the offsets the first pass reports.
+        let base = archive(&[
+            (b"entry.obj/", &object_header(false)),
+            (b"other.obj/", &object_header(false)),
+        ]);
+        let first = Archive::parse("t.lib", &base).unwrap();
+        assert_eq!(first.symbols().len(), 0, "an archive with no index names nothing");
+        let offset = first.members[1].offset;
+
+        let mut index = Vec::new();
+        index.extend_from_slice(&2u32.to_be_bytes());
+        index.extend_from_slice(&(offset as u32).to_be_bytes());
+        index.extend_from_slice(&0xffff_ffffu32.to_be_bytes());
+        index.extend_from_slice(b"needed\0missing\0");
+        let mut bytes = base;
+        bytes.extend_from_slice(&member(b"/", &index));
+
+        let a = Archive::parse("t.lib", &bytes).unwrap();
+        assert_eq!(a.symbols(), [(b"needed".as_slice(), 1usize)].to_vec());
+    }
+
+    #[test]
+    fn the_first_index_member_is_the_one_that_counts() {
+        // `libcmt.lib` carries a second member named `/` after its symbol
+        // index. Reading the last of them finds no plausible count and the link
+        // falls back to opening every member, which costs more than the whole
+        // search that follows (段階4-LAZYMEM2).
+        let base = archive(&[(b"entry.obj/", &object_header(false))]);
+        let offset = Archive::parse("t.lib", &base).unwrap().members[0].offset;
+
+        let mut good = Vec::new();
+        good.extend_from_slice(&1u32.to_be_bytes());
+        good.extend_from_slice(&(offset as u32).to_be_bytes());
+        good.extend_from_slice(b"keepme\0");
+        let mut junk = Vec::new();
+        junk.extend_from_slice(b"not an index at all, but a member with the same name");
+
+        let mut bytes = base;
+        bytes.extend_from_slice(&member(b"/", &good));
+        bytes.extend_from_slice(&member(b"/", &junk));
+
+        let a = Archive::parse("t.lib", &bytes).unwrap();
+        assert_eq!(a.symbols(), [(b"keepme".as_slice(), 0usize)].to_vec());
     }
 
     #[test]

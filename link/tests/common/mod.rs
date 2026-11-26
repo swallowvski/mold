@@ -23,6 +23,9 @@ pub struct Tools {
     pub lld_link: Option<PathBuf>,
     pub readobj: Option<PathBuf>,
     pub ar: Option<PathBuf>,
+    /// `llvm-pdbutil`, used to check that a PDB we wrote is a file a tool can
+    /// open. Absent on machines without LLVM.
+    pub pdbutil: Option<PathBuf>,
 }
 
 /// The first of an environment override and a bare name on PATH that
@@ -52,6 +55,7 @@ pub fn tools() -> Option<Tools> {
         lld_link: tool("MOLD_COFF_LLD_LINK", "lld-link"),
         readobj: tool("MOLD_COFF_READOBJ", "llvm-readobj"),
         ar: tool("MOLD_COFF_LLVM_AR", "llvm-ar"),
+        pdbutil: tool("MOLD_COFF_PDBUTIL", "llvm-pdbutil"),
     })
 }
 
@@ -73,11 +77,12 @@ impl Drop for Work {
 }
 
 impl Work {
-    /// The object assembled from `<stem>.s` in the fixture directory.
+    /// The object built from `<stem>.s`, `<stem>.c` or `<stem>.cpp` in the
+    /// fixture directory.
     pub fn object(&self, stem: &str) -> PathBuf {
         self.objects
             .get(stem)
-            .unwrap_or_else(|| panic!("no fixture named {stem}.s was assembled"))
+            .unwrap_or_else(|| panic!("no fixture named {stem}.s/.c/.cpp was assembled"))
             .clone()
     }
 }
@@ -98,13 +103,14 @@ pub fn work(tools: &Tools, fixtures: &str) -> Option<Work> {
     let mut sources: Vec<PathBuf> = fs::read_dir(&fixtures)
         .ok()?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext == "s"))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "s" || ext == "c" || ext == "cpp"))
         .collect();
     sources.sort();
     for source in sources {
         let stem = source.file_stem()?.to_string_lossy().into_owned();
         let object = dir.join(format!("{stem}.obj"));
-        let ok = Command::new(&tools.clang)
+        let mut command = Command::new(&tools.clang);
+        command
             .arg("--target=x86_64-pc-windows-msvc")
             .arg("-c")
             .arg(&source)
@@ -112,9 +118,14 @@ pub fn work(tools: &Tools, fixtures: &str) -> Option<Work> {
             .arg(&object)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
+            .stderr(Stdio::null());
+        if source.extension().is_some_and(|ext| ext == "c") {
+            // A C fixture exists to carry CodeView: `.debug$S` and `.debug$T`
+            // are what the PDB tests need, and only `-g` emits them. Assembly
+            // and C++ fixtures are built as they always were.
+            command.arg("-g");
+        }
+        let ok = command.status().is_ok_and(|status| status.success());
         if !ok {
             return None;
         }
@@ -127,6 +138,22 @@ pub fn work(tools: &Tools, fixtures: &str) -> Option<Work> {
 }
 
 /// Bundles objects into a COFF archive, the way an archiver does it.
+/// Runs `llvm-pdbutil` over a PDB and returns what it printed. `None` means the
+/// tool is missing or the run failed, which a test treats as "cannot check",
+/// not as "the file is wrong".
+pub fn pdb_dump(tools: &Tools, options: &[&str], pdb: &Path) -> Option<String> {
+    let program = tools.pdbutil.as_ref()?;
+    let mut command = Command::new(program);
+    command.args(options).arg(pdb).stdin(Stdio::null());
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    Some(text)
+}
+
 pub fn archive(tools: &Tools, out: &Path, members: &[&Path]) -> bool {
     let Some(ar) = &tools.ar else { return false };
     let mut command = Command::new(ar);
@@ -195,6 +222,29 @@ pub fn options(out: &Path) -> Vec<String> {
     ]
 }
 
+/// The same options with no entry point named, so the link has to fall back on
+/// the subsystem's default -- which is what a Cargo command line does.
+pub fn options_without_entry(out: &Path, gui: bool) -> Vec<String> {
+    let mut args = options(out);
+    args.retain(|arg| !arg.starts_with("/ENTRY:"));
+    if gui {
+        args.push("/SUBSYSTEM:WINDOWS".to_owned());
+    }
+    args
+}
+
+/// `link_ours_optioned`, but with the entry point left unsaid.
+#[track_caller]
+pub fn link_ours_entryless(work: &Work, out: &Path, extra: &[&str], inputs: &[&Path], gui: bool) {
+    let log = work.dir.join(format!("{}.log", out.file_stem().unwrap().to_string_lossy()));
+    let mut args = options_without_entry(out, gui);
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    args.extend(inputs.iter().map(|path| path.to_string_lossy().into_owned()));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, text) = run(Path::new(env!("CARGO_BIN_EXE_mold-link")), &args, &log);
+    assert_eq!(code, Some(0), "mold-link failed: {text}");
+}
+
 /// Runs mold-link and says what it printed when it did not work.
 #[track_caller]
 pub fn link_ours(work: &Work, out: &Path, inputs: &[&Path]) {
@@ -222,16 +272,102 @@ pub fn link_reference(tools: &Tools, work: &Work, out: &Path, inputs: &[&Path]) 
     true
 }
 
+/// Links expecting failure, and returns what the linker said. A link that
+/// should refuse has to be checked as carefully as one that should succeed:
+/// the message is what tells a user where to look.
+#[track_caller]
+pub fn link_ours_failing(work: &Work, out: &Path, inputs: &[&Path]) -> String {
+    let log = work.dir.join(format!("{}.log", out.file_stem().unwrap().to_string_lossy()));
+    let mut args = options(out);
+    args.extend(inputs.iter().map(|path| path.to_string_lossy().into_owned()));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, text) = run(Path::new(env!("CARGO_BIN_EXE_mold-link")), &args, &log);
+    assert!(!matches!(code, Some(0)), "mold-link linked what it should refuse");
+    text
+}
+
+/// The same for the reference linker, or says there is none.
+#[track_caller]
+pub fn link_reference_failing(tools: &Tools, work: &Work, out: &Path, inputs: &[&Path]) -> String {
+    let Some(lld_link) = &tools.lld_link else {
+        eprintln!("skipped: no reference linker (set MOLD_COFF_LLD_LINK to lld-link)");
+        return String::new();
+    };
+    let log = work.dir.join(format!("{}-ref.log", out.file_stem().unwrap().to_string_lossy()));
+    let mut args = options(out);
+    args.extend(inputs.iter().map(|path| path.to_string_lossy().into_owned()));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, text) = run(lld_link, &args, &log);
+    assert!(!matches!(code, Some(0)), "lld-link linked what it should refuse");
+    text
+}
+
+/// Links with extra options ahead of the inputs, and returns the exit code
+/// with what was written to stderr: for the cases where the interesting part
+/// is the message.
+#[track_caller]
+pub fn link_ours_extra(work: &Work, out: &Path, extra: &[&str], inputs: &[&Path]) -> String {
+    let log = work.dir.join(format!("{}.log", out.file_stem().unwrap().to_string_lossy()));
+    let mut args = options(out);
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    args.extend(inputs.iter().map(|path| path.to_string_lossy().into_owned()));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (_, text) = run(Path::new(env!("CARGO_BIN_EXE_mold-link")), &args, &log);
+    text
+}
+
+/// Links with extra options ahead of the inputs, expecting success: for the
+/// cases where an option is what makes the link work.
+#[track_caller]
+pub fn link_ours_optioned(work: &Work, out: &Path, extra: &[&str], inputs: &[&Path]) {
+    let log = work.dir.join(format!("{}.log", out.file_stem().unwrap().to_string_lossy()));
+    let mut args = options(out);
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    args.extend(inputs.iter().map(|path| path.to_string_lossy().into_owned()));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, text) = run(Path::new(env!("CARGO_BIN_EXE_mold-link")), &args, &log);
+    assert_eq!(code, Some(0), "mold-link failed: {text}");
+}
+
+/// The same for the reference linker, or says it has none.
+#[track_caller]
+pub fn link_reference_optioned(
+    tools: &Tools,
+    work: &Work,
+    out: &Path,
+    extra: &[&str],
+    inputs: &[&Path],
+) -> bool {
+    let Some(lld_link) = &tools.lld_link else {
+        eprintln!("skipped: no reference linker (set MOLD_COFF_LLD_LINK to lld-link)");
+        return false;
+    };
+    let log = work.dir.join(format!("{}-ref.log", out.file_stem().unwrap().to_string_lossy()));
+    let mut args = options(out);
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    args.extend(inputs.iter().map(|path| path.to_string_lossy().into_owned()));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, text) = run(lld_link, &args, &log);
+    assert_eq!(code, Some(0), "lld-link failed: {text}");
+    true
+}
+
 /// The fields the loader acts on, read back out of an image.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Loaded {
     pub machine: u16,
     pub magic: u16,
     pub subsystem: u16,
+    /// What the image declares about how the loader may run it (DEP, ASLR).
+    pub dll_characteristics: u16,
     pub image_base: u64,
     pub section_alignment: u32,
     pub file_alignment: u32,
     pub size_of_headers: u32,
+    /// What the header says the image leaves zero. A section that has no bytes
+    /// in the file but occupies memory counts here, so folding one into
+    /// initialized data should take it out again.
+    pub size_of_uninitialized_data: u32,
     pub size_of_image: u32,
     pub entry_rva: u32,
     /// name, RVA, file offset, characteristics, virtual size.
@@ -239,6 +375,9 @@ pub struct Loaded {
     /// The import data directory: where the import directory table is and
     /// how long it is, both zero when the image imports nothing.
     pub import_directory: (u32, u32),
+    /// Every data directory the image names, as (index, RVA, size), in index
+    /// order, with the empty ones left out.
+    pub directories: Vec<(u32, u32, u32)>,
 }
 
 impl Loaded {
@@ -297,8 +436,10 @@ pub fn load(path: &Path) -> (Loaded, Vec<u8>) {
             section_alignment: optional.section_alignment.get(),
             file_alignment: optional.file_alignment.get(),
             size_of_headers: optional.size_of_headers.get(),
+            size_of_uninitialized_data: optional.size_of_uninitialized_data.get(),
             size_of_image: optional.size_of_image.get(),
             entry_rva: optional.address_of_entry_point.get(),
+            dll_characteristics: optional.dll_characteristics.get(),
             sections,
             import_directory: (
                 optional.data_directories[mold_coff::coff::IMAGE_DIRECTORY_ENTRY_IMPORT]
@@ -306,6 +447,13 @@ pub fn load(path: &Path) -> (Loaded, Vec<u8>) {
                     .get(),
                 optional.data_directories[mold_coff::coff::IMAGE_DIRECTORY_ENTRY_IMPORT].size.get(),
             ),
+            directories: (0..mold_coff::coff::IMAGE_NUMBEROF_DIRECTORY_ENTRIES as u32)
+                .filter_map(|index| {
+                    let dir = optional.data_directories[index as usize];
+                    let (rva, size) = (dir.virtual_address.get(), dir.size.get());
+                    (rva != 0 || size != 0).then_some((index, rva, size))
+                })
+                .collect(),
         },
         bytes,
     )
@@ -339,6 +487,87 @@ pub fn kernel32_lib() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// The library directories a C or C++ link needs: the MSVC runtime libraries
+/// (static and import) and the Windows SDK's UCRT and um libraries. Each is
+/// found where the build system keeps it, or named by `MOLD_COFF_MSVC_LIB`
+/// and `MOLD_COFF_SDK_LIB`. None when this machine has no Visual Studio and
+/// SDK, which is when the CRT tests skip.
+pub fn crt_libs() -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let sdk_root = |from_env: bool| -> Option<PathBuf> {
+        if from_env && let Some(path) = std::env::var_os("MOLD_COFF_SDK_LIB") {
+            let path = PathBuf::from(path);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+        let roots = [
+            std::env::var("ProgramFiles(x86)").unwrap_or_default(),
+            std::env::var("ProgramFiles").unwrap_or_default(),
+        ];
+        for root in roots.iter().filter(|r| !r.is_empty()) {
+            let kits = Path::new(root).join("Windows Kits\\10\\Lib");
+            let Ok(entries) = fs::read_dir(&kits) else { continue };
+            let mut versions: Vec<PathBuf> =
+                entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
+            versions.sort();
+            for version in versions.iter().rev() {
+                if version.join("um\\x64\\kernel32.lib").exists()
+                    && version.join("ucrt\\x64").is_dir()
+                {
+                    return Some(version.clone());
+                }
+            }
+        }
+        None
+    };
+    let msvc_root = || -> Option<PathBuf> {
+        if let Some(path) = std::env::var_os("MOLD_COFF_MSVC_LIB") {
+            let path = PathBuf::from(path);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+        let roots = [
+            std::env::var("ProgramFiles").unwrap_or_default(),
+            std::env::var("ProgramFiles(x86)").unwrap_or_default(),
+        ];
+        // Two layouts turn up here: `Microsoft Visual Studio\<year>\
+        // <edition>\VC\Tools\MSVC\<version>\lib\x64` and the same without the
+        // year, so look at each entry of the top directory and at the entries
+        // one level below it.
+        for root in roots.iter().filter(|r| !r.is_empty()) {
+            let base = Path::new(root).join("Microsoft Visual Studio");
+            let Ok(first) = fs::read_dir(&base) else { continue };
+            let entries: Vec<PathBuf> = first.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+            for entry in entries.iter() {
+                let children: Vec<PathBuf> = fs::read_dir(entry)
+                    .ok()
+                    .into_iter()
+                    .flat_map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()))
+                    .collect();
+                for candidate in std::iter::once(entry).chain(children.iter()) {
+                    let Ok(versions) = fs::read_dir(candidate.join("VC\\Tools\\MSVC")) else {
+                        continue;
+                    };
+                    let mut found: Vec<PathBuf> = versions
+                        .filter_map(|e| e.ok())
+                        .map(|e| e.path().join("lib\\x64"))
+                        .filter(|p| p.join("libcmt.lib").exists())
+                        .collect();
+                    found.sort();
+                    if let Some(latest) = found.pop() {
+                        return Some(latest);
+                    }
+                }
+            }
+        }
+        None
+    };
+    let msvc = msvc_root()?;
+    let sdk = sdk_root(true)?;
+    Some((msvc, sdk.join("ucrt\\x64"), sdk.join("um\\x64")))
 }
 
 /// Whether an image holds a byte pattern, which is how a test sees that a
@@ -384,4 +613,141 @@ pub fn assert_loader_fields(ours: &Loaded, reference: &Loaded) {
         let (name, ours_value, theirs) = field;
         assert_eq!(ours_value, theirs, "{name} differs from the reference");
     }
+}
+
+/// `link_reference_optioned`, with the entry point left unsaid.
+#[track_caller]
+pub fn link_reference_entryless(
+    tools: &Tools,
+    work: &Work,
+    out: &Path,
+    extra: &[&str],
+    inputs: &[&Path],
+    gui: bool,
+) -> bool {
+    let Some(lld) = tools.lld_link.as_ref() else { return false };
+    let log = work.dir.join(format!("{}.log", out.file_stem().unwrap().to_string_lossy()));
+    let mut args = options_without_entry(out, gui);
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    args.extend(inputs.iter().map(|path| path.to_string_lossy().into_owned()));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, _) = run(lld, &args, &log);
+    code == Some(0)
+}
+
+/// Runs a program in a directory, setting or clearing environment variables,
+/// and returns the exit code and what it printed. A `None` value clears the
+/// variable, which is how a link is tested with no `LIB` in the environment at
+/// all -- the parent test process may well have one.
+#[allow(clippy::too_many_arguments)]
+pub fn run_env(
+    program: &Path,
+    args: &[&str],
+    stderr_to: &Path,
+    cwd: &Path,
+    env: &[(&str, Option<&Path>)],
+) -> (Option<i32>, String) {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(File::create(stderr_to).expect("create the stderr log")));
+    for (name, value) in env {
+        match value {
+            Some(value) => {
+                command.env(name, value);
+            }
+            None => {
+                command.env_remove(name);
+            }
+        }
+    }
+    let status = command.status().expect("the tool ran");
+    (status.code(), fs::read_to_string(stderr_to).unwrap_or_default())
+}
+
+/// Runs a build tool with both streams written to files (the sandbox forbids
+/// captured pipes), returning the exit code and what it printed.
+#[allow(clippy::too_many_arguments)]
+pub fn run_logged(
+    program: &Path,
+    args: &[&str],
+    cwd: &Path,
+    log: &Path,
+    env: &[(&str, Option<&Path>)],
+    clear: &[&str],
+) -> (Option<i32>, String) {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(File::create(log).expect("create the log")))
+        .stderr(Stdio::from(
+            File::create(log.with_extension("stderr")).expect("create the stderr log"),
+        ));
+    for (name, value) in env {
+        match value {
+            Some(value) => {
+                command.env(name, value);
+            }
+            None => {
+                command.env_remove(name);
+            }
+        }
+    }
+    for name in clear {
+        command.env_remove(name);
+    }
+    let status = command.status().expect("the tool ran");
+    let mut text = fs::read_to_string(log).unwrap_or_default();
+    text.push_str(&fs::read_to_string(log.with_extension("stderr")).unwrap_or_default());
+    (status.code(), text)
+}
+
+/// The unwind records of an image, as `(function RVA, unwind-info RVA)` in the
+/// order they were written. The loader binary-searches this table by address,
+/// so a caller can check that it is ascending.
+pub fn unwind_records(loaded: &Loaded, bytes: &[u8]) -> Vec<(u32, u32)> {
+    let Some((_, rva, _, _, virtual_size)) = loaded.sections.iter().find(|s| s.0 == b".pdata")
+    else {
+        return Vec::new();
+    };
+    let at = match loaded.offset_of(*rva) {
+        Some(at) => at,
+        None => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for index in 0..(*virtual_size as usize / 12) {
+        let field = at + index * 12;
+        if field + 12 > bytes.len() {
+            break;
+        }
+        let begin = u32::from_le_bytes([
+            bytes[field],
+            bytes[field + 1],
+            bytes[field + 2],
+            bytes[field + 3],
+        ]);
+        let unwind = u32::from_le_bytes([
+            bytes[field + 8],
+            bytes[field + 9],
+            bytes[field + 10],
+            bytes[field + 11],
+        ]);
+        out.push((begin, unwind));
+    }
+    out
+}
+
+/// Where `cargo` is, or None when the machine has no Cargo to drive.
+pub fn cargo() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|dir| {
+        let candidate = dir.join(name);
+        candidate.is_file().then_some(candidate)
+    })
 }

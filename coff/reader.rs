@@ -85,6 +85,51 @@ impl<'a> Object<'a> {
         let sym = &self.symbols[i - 1];
         (sym.index == record_index).then_some(sym)
     }
+
+    /// The weak externals this object carries, as pairs of the name it asks
+    /// for and the name to answer it with. A weak external is a reference
+    /// written into the symbol table rather than a relocation: the object
+    /// wants a name that nothing here necessarily defines, and the auxiliary
+    /// record names the alternate by its index in the symbol table.
+    ///
+    /// `cl.exe` points at the alternate itself -- in `libcmt.lib`,
+    /// `??_Etype_info@@UEAAPEAXI@Z` (weak) points at
+    /// `??_Gtype_info@@UEAAPEAXI@Z`, defined two records earlier in the same
+    /// member. Only that form is reported here: `clang` writes a record with
+    /// no section instead, and both `link.exe` and `lld-link` leave such a
+    /// name unresolved when nothing defines it, so the default encoded in its
+    /// name is not something to follow.
+    /// The common definitions this object carries, as name and size in bytes.
+    /// A link has to give one name as much room as the largest request asks
+    /// for, and nothing else can answer the name.
+    pub fn commons(&self) -> Vec<(&'a [u8], u32)> {
+        self.symbols
+            .iter()
+            .filter(|sym| is_common(sym))
+            .map(|sym| (sym.name, sym.record.value.get()))
+            .collect()
+    }
+
+    pub fn weak_externals(&self) -> Vec<(&'a [u8], &'a [u8])> {
+        let mut out = Vec::new();
+        for sym in &self.symbols {
+            if sym.record.storage_class != IMAGE_SYM_CLASS_WEAK_EXTERNAL || sym.name.is_empty() {
+                continue;
+            }
+            let Some(aux) = sym.aux.get(0..4) else { continue };
+            let index = u32::from_le_bytes([aux[0], aux[1], aux[2], aux[3]]) as usize;
+            let Some(alternate) = self.symbol_at(index) else { continue };
+            // A section number that is not positive names a place nowhere:
+            // such a record is a marker, not an answer.
+            if alternate.record.section_number.get() <= IMAGE_SYM_UNDEFINED
+                || alternate.name.is_empty()
+            {
+                continue;
+            }
+            out.push((sym.name, alternate.name));
+        }
+        out
+    }
 }
 
 /// One section of an object file, with its contents and relocations.
@@ -123,6 +168,20 @@ pub struct Symbol<'a> {
 #[inline]
 pub fn is_defined(sym: &Symbol<'_>) -> bool {
     sym.record.section_number.get() != IMAGE_SYM_UNDEFINED
+}
+
+/// A common definition: no section, a value that is the size in bytes, and no
+/// type. C's tentative definitions (`int x;`) are written this way, and so is
+/// the CRT's `__dyn_tls_init_callback` in `libcmt.lib(dyn_tls_init.obj)`.
+/// `lld-link` counts the name as defined and never asks an archive for it,
+/// giving the largest size asked for across the inputs; we treated it as a
+/// missing name and searched, which took `libcmt.lib(tlsdyn.obj)` -- a member
+/// `lld-link` does not read at all (段階2-DUPLIB3, measured).
+pub fn is_common(sym: &Symbol<'_>) -> bool {
+    sym.record.section_number.get() == IMAGE_SYM_UNDEFINED
+        && sym.record.value.get() != 0
+        && sym.record.symbol_type.get() == 0
+        && sym.record.storage_class == IMAGE_SYM_CLASS_EXTERNAL
 }
 
 /// Reads the object in `bytes`, quoting `name` in diagnostics.
@@ -257,10 +316,19 @@ fn read_sections<'a>(
         let contents = if size == 0 {
             &[][..]
         } else if off == 0 {
-            return Err(read_error!(
-                label,
-                "{size} bytes of data are declared with no position in the file"
-            ));
+            // An uninitialized section says how many bytes it will need
+            // without holding any: `.bss` in an object is that shape, and
+            // `cl.exe` sometimes leaves a number in `SizeOfRawData` as well
+            // as in `VirtualSize`. Only a section that claims to hold data
+            // and points nowhere is a broken file.
+            if record.characteristics.get() & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0 {
+                &[][..]
+            } else {
+                return Err(read_error!(
+                    label,
+                    "{size} bytes of data are declared with no position in the file"
+                ));
+            }
         } else {
             slice_at(&label, bytes, off, size, "the section's data")?
         };
@@ -610,6 +678,155 @@ mod tests {
         bytes[at..at + 4].copy_from_slice(&100_000u32.to_le_bytes());
         let err = parse("longname.obj", &bytes).expect_err("an out-of-range long name");
         assert!(err.to_string().contains("long-name offset"), "{err}");
+    }
+
+    /// An object with one section and no symbols, as small as a COFF object
+    /// can be: enough to hold a section header whose numbers matter.
+    fn one_section(characteristics: u32, size_of_raw_data: u32, pointer: u32) -> Vec<u8> {
+        let mut bytes = vec![0; 20 + 40];
+        bytes[0..2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        bytes[2..4].copy_from_slice(&1u16.to_le_bytes());
+        bytes[16..18].copy_from_slice(&0u16.to_le_bytes());
+        bytes[20..25].copy_from_slice(b".bss\0");
+        // SectionHeader: name[8], VirtualSize, VirtualAddress, SizeOfRawData,
+        // PointerToRawData ... at 8, 12, 16, 20 within the record, which
+        // begins right after the 20-byte file header.
+        bytes[28..32].copy_from_slice(&16u32.to_le_bytes());
+        bytes[36..40].copy_from_slice(&size_of_raw_data.to_le_bytes());
+        bytes[40..44].copy_from_slice(&pointer.to_le_bytes());
+        bytes[56..60].copy_from_slice(&characteristics.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn an_uninitialized_section_needs_no_bytes_in_the_file() {
+        // `cl.exe` writes a `.bss` that names a size in both SizeOfRawData
+        // and VirtualSize while pointing at nothing. The bytes it will need
+        // are not in the file, and that is what the section type says.
+        let bytes = one_section(IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ, 16, 0);
+        let obj = parse("bss.obj", &bytes).expect("a .bss with a size and no data");
+        assert!(obj.sections[0].contents.is_empty());
+        assert_eq!(obj.sections[0].record.virtual_size.get(), 16);
+
+        // A section that claims to hold initialized data at no position in
+        // the file is still a broken input.
+        let bytes = one_section(IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ, 16, 0);
+        let err = parse("data.obj", &bytes).expect_err("a section with no data at all");
+        assert!(err.to_string().contains("no position in the file"), "{err}");
+    }
+
+    /// A code section, then a symbol table holding the 18-byte `records` in
+    /// order (auxiliary records included, where the symbol before them says
+    /// how many there are), then an empty string table.
+    fn with_symbols(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = vec![0; 20 + 40];
+        bytes[0..2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        bytes[2..4].copy_from_slice(&1u16.to_le_bytes());
+        bytes[16..18].copy_from_slice(&0u16.to_le_bytes());
+        bytes[20..25].copy_from_slice(b".text");
+        bytes[56..60].copy_from_slice(
+            &(IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ).to_le_bytes(),
+        );
+        let table = bytes.len();
+        bytes[8..12].copy_from_slice(&(table as u32).to_le_bytes());
+        bytes[12..16].copy_from_slice(&(records.len() as u32).to_le_bytes());
+        for record in records {
+            bytes.extend_from_slice(record);
+        }
+        // A string table whose only byte-count is its own length field.
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes
+    }
+
+    /// One symbol record: name, value, section number, type, storage class,
+    /// and the number of auxiliary records that follow it.
+    fn symbol_record(
+        name: &[u8],
+        value: u32,
+        section: i16,
+        kind: u16,
+        storage: u8,
+        aux: u8,
+    ) -> Vec<u8> {
+        let mut record = vec![0; 18];
+        let len = name.len().min(8);
+        record[0..len].copy_from_slice(&name[..len]);
+        record[8..12].copy_from_slice(&value.to_le_bytes());
+        record[12..14].copy_from_slice(&section.to_le_bytes());
+        record[14..16].copy_from_slice(&kind.to_le_bytes());
+        record[16] = storage;
+        record[17] = aux;
+        record
+    }
+
+    /// An auxiliary record for a weak external, naming the alternate by its
+    /// index in the symbol table.
+    fn weak_aux(target: u32) -> Vec<u8> {
+        let mut record = vec![0; 18];
+        record[0..4].copy_from_slice(&target.to_le_bytes());
+        record
+    }
+
+    #[test]
+    fn a_common_definition_carries_a_size_and_no_section() {
+        // `int x;` in C, and the CRT's `__dyn_tls_init_callback`: no section, a
+        // value that is the size, no type. It is not a name to be answered from
+        // an archive, even though it carries no section.
+        let tentative =
+            symbol_record(b"tenta8", 8, IMAGE_SYM_UNDEFINED, 0, IMAGE_SYM_CLASS_EXTERNAL, 0);
+        let bytes = with_symbols(&[tentative]);
+        let object = parse("common.obj", &bytes).expect("a common definition");
+        assert_eq!(object.commons(), [(b"tenta8".as_slice(), 8u32)]);
+        assert!(is_common(&object.symbols[0]));
+        assert!(!is_defined(&object.symbols[0]), "a common is not a placed definition");
+    }
+
+    #[test]
+    fn a_name_that_is_only_asked_for_is_not_a_common_definition() {
+        let missing =
+            symbol_record(b"missing", 0, IMAGE_SYM_UNDEFINED, 0, IMAGE_SYM_CLASS_EXTERNAL, 0);
+        let bytes = with_symbols(&[missing]);
+        let object = parse("undef.obj", &bytes).expect("an external with nothing behind it");
+        assert!(object.commons().is_empty(), "{:?}", object.commons());
+        assert!(!is_common(&object.symbols[0]));
+    }
+
+    #[test]
+    fn a_weak_external_names_the_symbol_it_falls_back_on() {
+        // The shape `cl.exe` writes in `libcmt.lib`: the weak external is
+        // undefined here, and its auxiliary record points at a symbol this
+        // same member defines.
+        let defined = symbol_record(b"real\0\0\0\0", 0, 1, 0x20, IMAGE_SYM_CLASS_EXTERNAL, 0);
+        let weak = symbol_record(b"wanted", 0, 0, 0x20, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1);
+        let bytes = with_symbols(&[defined, weak, weak_aux(0)]);
+        let object = parse("weak.obj", &bytes).expect("a weak external");
+        assert_eq!(object.weak_externals(), [(b"wanted".as_slice(), b"real".as_slice())]);
+    }
+
+    #[test]
+    fn a_weak_external_with_nothing_behind_it_names_no_alternate() {
+        // `clang` writes a record with no section in it, and both `link.exe`
+        // and `lld-link` leave the name unresolved when nothing defines it,
+        // so nothing is offered here either.
+        let marker =
+            symbol_record(b"defult", 0, IMAGE_SYM_ABSOLUTE, 0, IMAGE_SYM_CLASS_EXTERNAL, 0);
+        let weak = symbol_record(b"wanted", 0, 0, 0x20, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1);
+        let bytes = with_symbols(&[marker, weak, weak_aux(0)]);
+        let object = parse("weak2.obj", &bytes).expect("a weak external with a marker");
+        assert!(object.weak_externals().is_empty());
+
+        // An index past the end of the table, and a record that promised an
+        // auxiliary record it does not have, are both read as no alternate
+        // rather than as an error: the object is still linkable.
+        let weak_only = symbol_record(b"lonely", 0, 0, 0x20, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 0);
+        let bytes = with_symbols(&[weak_only]);
+        let object = parse("weak3.obj", &bytes).expect("a weak external with no aux record");
+        assert!(object.weak_externals().is_empty());
+
+        let dangling = symbol_record(b"broken", 0, 0, 0x20, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1);
+        let bytes = with_symbols(&[dangling, weak_aux(99)]);
+        let object = parse("weak4.obj", &bytes).expect("a weak external pointing past the table");
+        assert!(object.weak_externals().is_empty());
     }
 
     #[test]

@@ -91,8 +91,11 @@ fn an_imported_function_is_linked_the_way_lld_links_it() {
             "{fixture}: the DLL is named wrong"
         );
 
-        // The lookup table says which name to fetch, and says so with the
-        // hint the import library gave: Sleep's is 1480.
+        // The lookup table says which name to fetch, and says so with the hint
+        // the import library gave. That number belongs to the SDK on the
+        // machine -- Sleep is 1485 in Windows Kit 10.0.26100 where an earlier
+        // kit said 1480 -- so the check is against what the reference linker
+        // carries for the same library, not a fixed number (段階4-B-VS-CROSS).
         let lookup = table_entry(&loaded, &bytes, directory.lookup, 0);
         assert_eq!(lookup >> 63, 0, "{fixture}: an import by name has the ordinal flag clear");
         let hint_name = loaded.offset_of(lookup as u32).expect("the hint/name entry is placed");
@@ -100,7 +103,20 @@ fn an_imported_function_is_linked_the_way_lld_links_it() {
         let name: Vec<u8> =
             bytes[hint_name + 2..].iter().copied().take_while(|&b| b != 0).collect();
         assert_eq!(name, b"Sleep", "{fixture}: the wrong name is imported");
-        assert_eq!(hint, 1480, "{fixture}: the hint from the library was not carried through");
+        let reference = work.dir.join(format!("{fixture}-ref.exe"));
+        if link_reference(&tools, &work, &reference, &[&object, &library]) {
+            let (loaded_ref, ref_bytes) = load(&reference);
+            let directory_ref =
+                read_directory(&loaded_ref, &ref_bytes).expect("the reference imports nothing");
+            let lookup_ref = table_entry(&loaded_ref, &ref_bytes, directory_ref.lookup, 0);
+            let at_ref =
+                loaded_ref.offset_of(lookup_ref as u32).expect("the reference's entry is placed");
+            assert_eq!(
+                hint,
+                u16::from_le_bytes([ref_bytes[at_ref], ref_bytes[at_ref + 1]]),
+                "{fixture}: the hint differs from the reference linker's"
+            );
+        }
         assert_eq!(
             table_entry(&loaded, &bytes, directory.lookup, 1),
             0,

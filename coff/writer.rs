@@ -57,7 +57,7 @@ pub struct DirectoryRef {
 }
 
 /// The layout to write.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Options {
     pub machine: u16,
     /// The entry point: what the loader starts executing.
@@ -66,6 +66,11 @@ pub struct Options {
     /// `/FIXED`: no base relocations, so the loader maps the image at its
     /// preferred base or refuses to run it.
     pub is_fixed: bool,
+    /// `/NXCOMPAT[:YES|:NO]`: whether the image declares itself able to run
+    /// with data execution prevention on. `lld-link` leaves the bit set by
+    /// default and clears it for `/NXCOMPAT:NO`, measured as `0x8160` and
+    /// `0x8060` for the same input.
+    pub nx_compat: bool,
     /// Bytes of uninitialized (`.bss`-like) sections: they occupy memory but
     /// store nothing in the file.
     pub uninitialized_data: u32,
@@ -74,6 +79,12 @@ pub struct Options {
     pub file_alignment: u32,
     /// The import directory table, when the image imports anything.
     pub imports: Option<DirectoryRef>,
+    /// The other entries the header names: each is a `DataDirectory` index
+    /// and where it points. The import entry belongs to `imports` above, so
+    /// an index of one here is a mistake rather than a second opinion.
+    /// An entry the link cannot name is left out, which is what the format
+    /// asks for: a zeroed entry means "nothing of this kind in the image".
+    pub directories: Vec<(u32, DirectoryRef)>,
 }
 
 /// One section of the image. `build` assigns `rva` and `file_offset`, so a
@@ -84,13 +95,29 @@ pub struct OutputSection {
     pub name: Vec<u8>,
     pub characteristics: u32,
     pub contents: Vec<u8>,
+    /// Bytes the section occupies in memory and not in the file: the
+    /// uninitialized tail of `.bss`. The loader leaves that part zero, which
+    /// is why the virtual size can exceed the size of the raw data.
+    pub virtual_extra: u32,
     pub rva: u32,
     pub file_offset: u32,
 }
 
 impl OutputSection {
     pub fn new(name: Vec<u8>, characteristics: u32) -> Self {
-        Self { name, characteristics, contents: Vec::new(), rva: 0, file_offset: 0 }
+        Self {
+            name,
+            characteristics,
+            contents: Vec::new(),
+            virtual_extra: 0,
+            rva: 0,
+            file_offset: 0,
+        }
+    }
+
+    /// The extent of the section as the loader sees it.
+    pub fn virtual_len(&self) -> usize {
+        self.contents.len() + self.virtual_extra as usize
     }
 }
 
@@ -152,6 +179,39 @@ pub fn place(options: &Options, sections: &mut [OutputSection]) -> Result<Layout
             ));
         }
     }
+    // The other directories the header will name are checked the same way:
+    // an entry that runs past its section would make the image lie.
+    for (index, dir) in &options.directories {
+        if *index >= IMAGE_NUMBEROF_DIRECTORY_ENTRIES as u32 {
+            return Err(write_error!(
+                "data directory {} is past the {} the header holds",
+                index,
+                IMAGE_NUMBEROF_DIRECTORY_ENTRIES
+            ));
+        }
+        if *index as usize == IMAGE_DIRECTORY_ENTRY_IMPORT {
+            return Err(write_error!(
+                "the import directory is given twice; use the imports field, not a directory entry"
+            ));
+        }
+        let Some(section) = sections.get(dir.section) else {
+            return Err(write_error!(
+                "data directory {} names section {}, which the image does not have",
+                index,
+                dir.section
+            ));
+        };
+        if dir.offset as usize + dir.size as usize > section.contents.len() {
+            return Err(write_error!(
+                "data directory {} at offset {:#x} with {} bytes runs past the {} bytes of {}",
+                index,
+                dir.offset,
+                dir.size,
+                section.contents.len(),
+                String::from_utf8_lossy(&section.name)
+            ));
+        }
+    }
     for (name, align) in
         [("SectionAlignment", options.section_alignment), ("FileAlignment", options.file_alignment)]
     {
@@ -176,12 +236,21 @@ pub fn place(options: &Options, sections: &mut [OutputSection]) -> Result<Layout
 
     // Walk the image twice: once to place the sections in both address
     // spaces, once to write.
+    //
+    // The file holds the headers first, and a section's bytes start after
+    // them -- not merely after one file-alignment block. The section table
+    // grows with the number of sections, and a link with the CRT fills
+    // fourteen or more entries, so a first section placed at
+    // `FileAlignment` would be written over the table's own tail and the
+    // image would describe itself wrongly.
     let mut rva = options.section_alignment;
-    let mut offset = options.file_alignment;
+    let mut offset = size_of_headers;
     for section in sections.iter_mut() {
         section.rva = rva;
-        section.file_offset = offset;
-        rva = align_to(rva as u64 + section.contents.len() as u64, options.section_alignment as u64)
+        // A section with no bytes in the file has no place in the file: its
+        // whole extent is the zero-filled tail the loader provides.
+        section.file_offset = if section.contents.is_empty() { 0 } else { offset };
+        rva = align_to(rva as u64 + section.virtual_len() as u64, options.section_alignment as u64)
             as u32;
         offset =
             align_to(offset as u64 + section.contents.len() as u64, options.file_alignment as u64)
@@ -217,9 +286,19 @@ pub fn write(options: &Options, layout: &Layout, sections: &[OutputSection]) -> 
     let mut out = vec![0u8; layout.file_len];
 
     // The DOS stub: the loader only needs `MZ` and e_lfanew, the offset of
-    // the COFF headers.
+    // the COFF headers. The bytes between are the little program that says the
+    // image cannot run under MS-DOS, which is what `lld-link` and `link.exe`
+    // put there -- and it is why their e_lfanew reads 120 rather than 64.
     out[..2].copy_from_slice(b"MZ");
+    // The remaining MS-DOS header fields carry the values `lld-link` states, so
+    // its first 120 bytes and ours match exactly (measured byte by byte: the
+    // four fields at 0x02, 0x04, 0x08 and 0x18 were the only difference).
+    out[0x02..0x04].copy_from_slice(&0x78u16.to_le_bytes()); // e_cblp
+    out[0x04..0x06].copy_from_slice(&1u16.to_le_bytes()); // e_cp
+    out[0x08..0x0a].copy_from_slice(&4u16.to_le_bytes()); // e_minalloc
+    out[0x18..0x1a].copy_from_slice(&0x40u16.to_le_bytes()); // e_lfarlc
     out[0x3c..0x40].copy_from_slice(&(DOS_STUB_SIZE as u32).to_le_bytes());
+    out[64..64 + DOS_STUB_PROGRAM.len()].copy_from_slice(&DOS_STUB_PROGRAM);
 
     let at = DOS_STUB_SIZE;
     out[at..at + 4].copy_from_slice(b"PE\0\0");
@@ -242,6 +321,12 @@ pub fn write(options: &Options, layout: &Layout, sections: &[OutputSection]) -> 
     let mut directories = [DataDirectory::default(); IMAGE_NUMBEROF_DIRECTORY_ENTRIES];
     if let Some(dir) = options.imports {
         directories[IMAGE_DIRECTORY_ENTRY_IMPORT] = DataDirectory {
+            virtual_address: U32::new(sections[dir.section].rva + dir.offset),
+            size: U32::new(dir.size),
+        };
+    }
+    for (index, dir) in &options.directories {
+        directories[*index as usize] = DataDirectory {
             virtual_address: U32::new(sections[dir.section].rva + dir.offset),
             size: U32::new(dir.size),
         };
@@ -269,7 +354,7 @@ pub fn write(options: &Options, layout: &Layout, sections: &[OutputSection]) -> 
         size_of_headers: U32::new(layout.size_of_headers),
         subsystem: U16::new(options.subsystem),
         dll_characteristics: U16::new(
-            IMAGE_DLLCHARACTERISTICS_NX_COMPAT
+            if options.nx_compat { IMAGE_DLLCHARACTERISTICS_NX_COMPAT } else { 0 }
                 | IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE
                 | IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA
                 | if options.is_fixed { 0 } else { IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE },
@@ -288,7 +373,7 @@ pub fn write(options: &Options, layout: &Layout, sections: &[OutputSection]) -> 
     for section in sections.iter() {
         let mut hdr = SectionHeader {
             name: [0; 8],
-            virtual_size: U32::new(section.contents.len() as u32),
+            virtual_size: U32::new(section.virtual_len() as u32),
             virtual_address: U32::new(section.rva),
             size_of_raw_data: U32::new(align_to(
                 section.contents.len() as u64,
@@ -356,11 +441,13 @@ mod tests {
             entry: EntryRef { section: 0, offset: 0 },
             subsystem: IMAGE_SUBSYSTEM_WINDOWS_CUI,
             is_fixed: true,
+            nx_compat: true,
             uninitialized_data: 0,
             image_base: DEFAULT_IMAGE_BASE,
             section_alignment: DEFAULT_SECTION_ALIGNMENT,
             file_alignment: DEFAULT_FILE_ALIGNMENT,
             imports: None,
+            directories: Vec::new(),
         }
     }
 
@@ -389,10 +476,112 @@ mod tests {
 
         // A directory that runs past its section is refused before any byte
         // is written.
-        let mut bad = opt;
+        let mut bad = opt.clone();
         bad.imports = Some(DirectoryRef { section: 1, offset: 40, size: 40 });
         let err = place(&bad, &mut sections).expect_err("an out-of-range import directory");
         assert!(err.to_string().contains("runs past"), "{err}");
+    }
+
+    #[test]
+    fn a_section_can_reach_past_the_bytes_the_file_carries() {
+        // `.bss`: the loader zeroes what the file does not hold, so a
+        // section's virtual extent can pass its bytes, and a section with no
+        // bytes at all has no place in the file.
+        let mut sections = vec![text_section()];
+        let mut bss = OutputSection::new(
+            b".bss".to_vec(),
+            IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+        );
+        bss.virtual_extra = 13;
+        sections.push(bss);
+
+        let mut opt = options();
+        opt.uninitialized_data = 13;
+        let layout = place(&opt, &mut sections).unwrap();
+        assert_eq!(sections[1].rva, 0x2000);
+        assert_eq!(sections[1].file_offset, 0, "a section with no bytes was given a file place");
+        assert_eq!(layout.size_of_image, 0x1000 * 3, "the zero-filled extent is part of the image");
+
+        let out = write(&opt, &layout, &sections);
+        let lfanew = u32::from_le_bytes([out[0x3c], out[0x3d], out[0x3e], out[0x3f]]) as usize;
+        let shdr = record_from_bytes::<SectionHeader>(&out[lfanew + 264 + 40..]);
+        assert_eq!(shdr.virtual_size.get(), 13);
+        assert_eq!(shdr.size_of_raw_data.get(), 0);
+        assert_eq!(shdr.pointer_to_raw_data.get(), 0);
+        assert_eq!(shdr.characteristics.get() & IMAGE_SCN_CNT_UNINITIALIZED_DATA, 0x80);
+
+        let optional = record_from_bytes::<OptionalHeader64>(&out[lfanew + 24..]);
+        assert_eq!(optional.size_of_uninitialized_data.get(), 13);
+        // The file ends after the last byte of real content: two file-aligned
+        // blocks, headers and `.text`.
+        assert_eq!(out.len(), 0x400);
+    }
+
+    #[test]
+    fn a_section_table_that_needs_more_than_one_block_keeps_its_place() {
+        // The header block grows with the number of sections, and the file's
+        // data starts after that block, not after one alignment unit. A CRT
+        // link reaches fourteen sections, whose table ends at 888 bytes --
+        // past the 512-byte first block -- and writing `.text` there would
+        // overwrite the table the image is read through.
+        let mut sections: Vec<OutputSection> = (0..14)
+            .map(|i| {
+                OutputSection::new(
+                    format!(".sec{i}").into_bytes(),
+                    IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+                )
+            })
+            .collect();
+        for section in sections.iter_mut() {
+            section.contents = b"contents".to_vec();
+        }
+        let options = Options { entry: EntryRef { section: 0, offset: 0 }, ..options() };
+        let layout = place(&options, &mut sections).unwrap();
+        let headers_len = DOS_STUB_SIZE
+            + 4
+            + size_of::<FileHeader>()
+            + size_of::<OptionalHeader64>()
+            + sections.len() * size_of::<SectionHeader>();
+        assert!(
+            layout.size_of_headers as usize >= headers_len,
+            "the header block ({:#x}) is smaller than the table it must hold ({headers_len:#x})",
+            layout.size_of_headers
+        );
+        assert_eq!(sections[0].file_offset, layout.size_of_headers);
+        for (index, section) in sections.iter().enumerate() {
+            assert!(
+                section.file_offset >= layout.size_of_headers,
+                "section {index} starts inside the headers at {:#x}",
+                section.file_offset
+            );
+            assert!(
+                (section.file_offset + section.contents.len() as u32) as usize <= layout.file_len,
+                "section {index} runs past the end of the file"
+            );
+        }
+
+        // The written file still carries every name where the table says it
+        // does: reading the image back is what a loader and `llvm-readobj` do.
+        let out = write(&options, &layout, &sections);
+        let lfanew = u32::from_le_bytes([out[0x3c], out[0x3d], out[0x3e], out[0x3f]]) as usize;
+        let table = lfanew + 4 + size_of::<FileHeader>() + size_of::<OptionalHeader64>();
+        for (index, section) in sections.iter().enumerate() {
+            let at = table + index * size_of::<SectionHeader>();
+            assert_eq!(
+                &out[at..at + 8],
+                &{
+                    let mut name = [0u8; 8];
+                    name[..section.name.len().min(8)]
+                        .copy_from_slice(&section.name[..section.name.len().min(8)]);
+                    name
+                }[..],
+                "section {index}'s name is not where its header is"
+            );
+        }
+        assert_eq!(
+            record_from_bytes::<FileHeader>(&out[lfanew + 4..]).number_of_sections.get(),
+            14
+        );
     }
 
     #[test]
@@ -403,6 +592,16 @@ mod tests {
         assert_eq!(&out[..2], b"MZ");
         let lfanew = u32::from_le_bytes([out[0x3c], out[0x3d], out[0x3e], out[0x3f]]) as usize;
         assert_eq!(lfanew, DOS_STUB_SIZE);
+        assert_eq!(lfanew, 120, "`lld-link`'s images start the PE header there");
+        assert_eq!(u16::from_le_bytes([out[0x02], out[0x03]]), 0x78, "e_cblp, as lld states");
+        assert_eq!(u16::from_le_bytes([out[0x04], out[0x05]]), 1, "e_cp, as lld states");
+        assert_eq!(u16::from_le_bytes([out[0x08], out[0x09]]), 4, "e_minalloc, as lld states");
+        assert_eq!(u16::from_le_bytes([out[0x18], out[0x19]]), 0x40, "e_lfarlc, as lld states");
+        assert_eq!(
+            &out[64 + 14..64 + 54],
+            b"This program cannot be run in DOS mode.$",
+            "the message the stub program prints"
+        );
         assert_eq!(&out[lfanew..lfanew + 4], b"PE\0\0");
 
         let file = record_from_bytes::<FileHeader>(&out[lfanew + 4..]);

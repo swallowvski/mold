@@ -57,7 +57,10 @@ pub const IMAGE_SYM_CLASS_EXTERNAL_DEFINITION: u8 = 1;
 pub const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2;
 pub const IMAGE_SYM_CLASS_STATIC: u8 = 3;
 pub const IMAGE_SYM_CLASS_LABEL: u8 = 6;
-pub const IMAGE_SYM_CLASS_WEAK_EXTERNAL: u8 = 107;
+// The StorageClass field of a symbol record. 105 is what the objects on this
+// machine carry for a weak external: both `cl.exe` and `clang` write it, and
+// `dumpbin` prints the record as `WeakExternal`.
+pub const IMAGE_SYM_CLASS_WEAK_EXTERNAL: u8 = 105;
 
 // The Type field of a relocation record, for AMD64.
 pub const IMAGE_REL_AMD64_ABSOLUTE: u16 = 0x0000;
@@ -78,8 +81,41 @@ pub const IMAGE_REL_AMD64_SREL32: u16 = 0x000e;
 pub const IMAGE_REL_AMD64_PAIR: u16 = 0x000f;
 pub const IMAGE_REL_AMD64_SSPAN32: u16 = 0x0010;
 
+/// The subsection kinds of a CodeView section (`.debug$S`), labelled by what
+/// their contents hold in the objects we measured (`-g` build of
+/// `tests/coff/fixtures/codeview/one.c`, 段階4-B-xxii): the 0xF1 sections carry
+/// symbol records -- `S_OBJNAME`, `S_COMPILE3`, `S_GPROC32_ID`, `S_PROCREF` --
+/// the 0xF2 section the line blocks, the 0xF3 section the source file names,
+/// and the 0xF4 section is a 24-byte table starting with a count and a
+/// 16-byte value. Microsoft and LLVM use other names for these numbers in
+/// places, and which name belongs to which number here is recorded as
+/// unconfirmed in `COFF_PROGRESS.md`; what is confirmed is the content.
+pub const CV_SECTION_SYMBOL_RECORDS: u32 = 0x00f1;
+pub const CV_SECTION_LINES: u32 = 0x00f2;
+pub const CV_SECTION_FILE_NAMES: u32 = 0x00f3;
+pub const CV_SECTION_COUNTED_TABLE: u32 = 0x00f4;
+
+/// A CodeView record kind, as `llvm-pdbutil` names it in its statistics of a
+/// `-g` object: the frame-pointer relative range of a variable.
+pub const CV_DEFRANGE_FRAMEPOINTER_REL: u16 = 0x1142;
+
 /// The data-directory entry that points at the import directory table.
 pub const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
+// The other entries a C or C++ image on this machine needs: the runtime
+// function table, the TLS directory, the load configuration, and the range
+// the loader writes function addresses into.
+pub const IMAGE_DIRECTORY_ENTRY_EXCEPTION: u32 = 3;
+pub const IMAGE_DIRECTORY_ENTRY_BASERELOC: u32 = 5;
+pub const IMAGE_DIRECTORY_ENTRY_DEBUG: u32 = 6;
+pub const IMAGE_DIRECTORY_ENTRY_TLS: u32 = 9;
+pub const IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG: u32 = 10;
+pub const IMAGE_DIRECTORY_ENTRY_IAT: u32 = 12;
+
+/// The `Type` field of a debug directory entry naming CodeView information.
+/// The entry itself is 28 bytes in the current form of the format: this field
+/// sits between the version numbers and `SizeOfData`, and `lld-link` writes it
+/// (measured in 段階4-B-i: the entry it wrote reads Type=2, SizeOfData=96).
+pub const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;
 
 // The Subsystem field of an optional header.
 pub const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
@@ -94,9 +130,28 @@ pub const IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE: u16 = 0x8000;
 /// The number of data directories an optional header holds.
 pub const IMAGE_NUMBEROF_DIRECTORY_ENTRIES: usize = 16;
 
-/// The size of the DOS stub we write: enough for the `MZ` signature and the
-/// `e_lfanew` field that points at the COFF headers.
-pub const DOS_STUB_SIZE: usize = 64;
+/// The size of the DOS stub we write. `lld-link` puts the COFF headers at file
+/// offset 120 (measured with `llvm-readobj`, and by reading `e_lfanew` straight
+/// out of its images), because its stub is the MS-DOS header plus a small
+/// program that prints a message and exits; ours used to be the header alone,
+/// which sat the PE signature at 64.
+pub const DOS_STUB_SIZE: usize = 120;
+
+/// The program part of the stub, at offset 64: `push cs`, `mov dx, 0x000e`,
+/// `mov ah, 0x09`, `int 0x21`, `mov ax, 0x4c01`, `int 0x21`, then the
+/// `$`-terminated message, padded so the stub stays a multiple of 8 bytes.
+/// The same program `lld-link` embeds (`dosProgram` in `lld/COFF/Writer.cpp`).
+pub const DOS_STUB_PROGRAM: [u8; DOS_STUB_SIZE - 64] = [
+    0x0e, 0x1f, // push cs
+    0xba, 0x0e, 0x00, // mov  dx, 0x000e
+    0xb4, 0x09, // mov  ah, 9
+    0xcd, 0x21, // int  0x21
+    0xb8, 0x01, 0x4c, // mov  ax, 0x4c01
+    0xcd, 0x21, // int  0x21
+    b'T', b'h', b'i', b's', b' ', b'p', b'r', b'o', b'g', b'r', b'a', b'm', b' ', b'c', b'a', b'n',
+    b'n', b'o', b't', b' ', b'b', b'e', b' ', b'r', b'u', b'n', b' ', b'i', b'n', b' ', b'D', b'O',
+    b'S', b' ', b'm', b'o', b'd', b'e', b'.', b'$', 0x00, 0x00,
+];
 
 /// The default base of an AMD64 image, and the alignment the format asks an
 /// image to keep: sections at page boundaries, data at file-block
@@ -111,6 +166,8 @@ pub const IMAGE_COMDAT_SELECT_ANY: u8 = 2;
 pub const IMAGE_COMDAT_SELECT_SAME_SIZE: u8 = 3;
 pub const IMAGE_COMDAT_SELECT_EXACT_MATCH: u8 = 4;
 pub const IMAGE_COMDAT_SELECT_ASSOCIATIVE: u8 = 5;
+pub const IMAGE_COMDAT_SELECT_LARGEST: u8 = 6;
+pub const IMAGE_COMDAT_SELECT_DE_DUP: u8 = 7;
 
 // The four directories of an import library's member header, as an array of
 // u16 counts; the member is named `/4` for its symbol-table offset.

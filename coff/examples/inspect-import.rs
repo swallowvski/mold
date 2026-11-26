@@ -36,6 +36,33 @@ fn main() {
         );
     }
 
+    // What the stubs themselves say. A member that carries an ordinal instead
+    // of a name cannot answer a symbol the program asked for by name, so the
+    // parsed form -- name, DLL, hint, and whether the name is absent -- is
+    // what decides whether such a member can be used at all.
+    let needle = want.as_bytes();
+    for member in archive.members.iter().filter(|m| m.is_import) {
+        if !member.data.windows(needle.len()).any(|w| w == needle)
+            && !member.name.windows(needle.len()).any(|w| w == needle)
+        {
+            continue;
+        }
+        let label = format!("{path}({})", String::from_utf8_lossy(&member.name));
+        match mold_coff::import::parse(&label, member.data) {
+            Ok(entry) => println!(
+                "  stub {}: name={:?} dll={:?} hint={:#x} by_ordinal={}",
+                String::from_utf8_lossy(&member.name),
+                String::from_utf8_lossy(entry.name),
+                String::from_utf8_lossy(entry.dll),
+                entry.hint,
+                entry.by_ordinal
+            ),
+            Err(err) => {
+                println!("  stub {}: refused: {err}", String::from_utf8_lossy(&member.name))
+            }
+        }
+    }
+
     // A hex dump of every member that names the symbol of interest. An
     // import library describes one import per member, and the `__imp_`
     // spelling a program links against is the linker's, not the member's,
