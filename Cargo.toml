@@ -5,6 +5,7 @@
 [workspace]
 resolver = "3"
 members = ["cli", "common", "elf", "macho", "coff", "link", "arch/*", "tests"]
+default-members = ["coff", "link"]
 
 [workspace.package]
 version = "3.0.0"
