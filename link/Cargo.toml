@@ -13,5 +13,8 @@ name = "mold-link"
 path = "main.rs"
 
 [dependencies]
+mimalloc = { package = "mold-mimalloc", version = "0.1.52" }
 mold-coff.workspace = true
-mold-common.workspace = true
+
+[features]
+system-allocator = []

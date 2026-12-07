@@ -46,7 +46,8 @@ mold-macho-x86_64 = { path = "arch/macho-x86_64", version = "=3.0.0" }
 mold-coff = { path = "coff", version = "=3.0.0" }
 
 [profile.release]
-panic = "abort"
+# `mold-link --daemon` catches per-request `DaemonExit` unwinds at the RPC boundary.
+panic = "unwind"
 # Copying generic and inline functions once per crate instead of once per
 # codegen unit makes the executable about a quarter smaller.
 codegen-units = 1

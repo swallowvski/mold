@@ -19,7 +19,95 @@
 //! `COFF_PROGRESS.md`.
 
 use crate::coff::*;
+use rayon::{self, prelude::*};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use xxhash_rust::xxh3;
+#[derive(Default)]
+pub struct FastHasher(u64);
+
+fn pdb_workers() -> usize {
+    static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WORKERS.get_or_init(|| {
+        std::env::var("MOLD_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(24))
+    })
+}
+
+fn pdb_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(pdb_workers())
+            .build()
+            .expect("create PDB rayon pool")
+    })
+}
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let word = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+}
+pub type FastBuildHasher = std::hash::BuildHasherDefault<FastHasher>;
+pub type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+type FastSet<K> = std::collections::HashSet<K, FastBuildHasher>;
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+impl std::hash::Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            self.0 = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+type IdentityBuildHasher = std::hash::BuildHasherDefault<IdentityHasher>;
+type IdentityMap<K, V> = HashMap<K, V, IdentityBuildHasher>;
 
 /// The block size of the internal file system. LLVM only handles 4096.
 const BLOCK: usize = 4096;
@@ -27,8 +115,6 @@ const BLOCK: usize = 4096;
 const MAGIC: &[u8] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0";
 
 /// The stream holding the old MSF directory: kept present and empty, because
-/// every reader counts the streams by index.
-const STREAM_OLD_DIRECTORY: usize = 0;
 /// The PDB stream: its header, the named stream map, and the feature codes.
 const STREAM_PDB: usize = 1;
 /// The type and id streams have fixed indices; the DBI stream names the modules.
@@ -121,10 +207,10 @@ pub struct Module<'a> {
     /// The names of those source files, in the order the object lists them. The
     /// DBI's file info substream holds them once each, and the per-module counts
     /// point into that run (段階4-B-xxxi).
-    pub source_files: Vec<String>,
+    pub source_files: Vec<Cow<'a, str>>,
     /// The files its line tables reference, which is what the DBI's global file
     /// table names. Empty when the module has no line information (段階4-FILEMAP).
-    pub referenced_files: Vec<String>,
+    pub referenced_files: Vec<Cow<'a, str>>,
 }
 
 /// The PDB stream: version, signature, age, GUID, then the named stream map and
@@ -222,16 +308,15 @@ pub struct TypeStreams {
     /// reader has to know which stream a field cites: that is this flag.
     pub maps: Vec<Vec<(bool, u32)>>,
     /// Input-local LF_FUNC_ID and LF_MFUNC_ID indices and the types they name.
-    pub function_types: Vec<HashMap<u32, u32>>,
+    pub function_types: Vec<FastMap<u32, u32>>,
+    tpi_hash: Option<TypeHashIndex>,
+    ipi_hash: Option<TypeHashIndex>,
 }
 
 pub fn merge_types(records: &[Vec<&[u8]>]) -> TypeStreams {
     // Nothing is held back: every record of every input is a candidate.
-    let keep: Vec<std::collections::HashSet<usize>> = records
-        .iter()
-        .map(|input| (0..input.len()).collect::<std::collections::HashSet<_>>())
-        .collect();
-    merge_types_pruned(records, &keep)
+    let keep: Vec<Vec<bool>> = records.iter().map(|input| vec![true; input.len()]).collect();
+    merge_types_pruned_flags(records, &keep)
 }
 
 /// The same merge, but only for the records each input says to keep. A record
@@ -243,18 +328,620 @@ pub fn merge_types_pruned(
     records: &[Vec<&[u8]>],
     keep: &[std::collections::HashSet<usize>],
 ) -> TypeStreams {
+    let flags: Vec<Vec<bool>> = records
+        .iter()
+        .enumerate()
+        .map(|(i, input)| {
+            (0..input.len())
+                .map(|position| keep.get(i).is_some_and(|set| set.contains(&position)))
+                .collect()
+        })
+        .collect();
+    merge_types_pruned_flags(records, &flags)
+}
+
+/// Extracts the raw 8-byte global type hashes from a `.debug$H` section if the
+/// header is valid (magic `0x0133C9C5`, version `0`, non-zero algorithm) and
+/// the payload holds exactly `record_count` 8-byte hashes.
+pub fn parse_ghashes(bytes: &[u8], record_count: usize) -> Option<&[u8]> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let alg = u16::from_le_bytes([bytes[6], bytes[7]]);
+    if magic != 0x0133_C9C5 || version != 0 || alg == 0 {
+        return None;
+    }
+    let payload = &bytes[8..];
+    if payload.len() != record_count.checked_mul(8)? {
+        return None;
+    }
+    Some(payload)
+}
+
+/// Maps input GHASHes to their canonical indices in a cached type merge.
+#[derive(Default, Debug)]
+pub struct TypeGhashIndex {
+    tpi: FastMap<u64, u32>,
+    ipi: FastMap<u64, u32>,
+}
+
+/// Build the index from the kept records of a completed GHASH merge.
+/// Cache users can build it lazily without adding work to one-shot merges.
+pub fn build_type_ghash_index(
+    records: &[Vec<&[u8]>],
+    ghashes: &[Option<&[u8]>],
+    keep: &[Vec<bool>],
+    maps: &[Vec<(bool, u32)>],
+) -> TypeGhashIndex {
+    let mut index = TypeGhashIndex::default();
+    for (oi, input) in records.iter().enumerate() {
+        let (Some(Some(bytes)), Some(flags), Some(row)) =
+            (ghashes.get(oi), keep.get(oi), maps.get(oi))
+        else {
+            continue;
+        };
+        let (hashes, _) = bytes.as_chunks::<8>();
+        for ((&flag, &(is_ipi, merged_ti)), &hash) in
+            flags.iter().zip(row).zip(hashes).take(input.len())
+        {
+            if !flag || merged_ti == 0 {
+                continue;
+            }
+            let stream = if is_ipi { &mut index.ipi } else { &mut index.tpi };
+            stream.entry(u64::from_le_bytes(hash)).or_insert(merged_ti);
+        }
+    }
+    index
+}
+
+/// Remap one input against cached type streams and collect its local function types.
+/// Returns `None` for malformed input or a kept hash missing from its stream.
+#[allow(clippy::type_complexity, reason = "returns the map and function types for one input")]
+pub fn remap_input_ghashes(
+    index: &TypeGhashIndex,
+    records: &[&[u8]],
+    ghashes: &[u8],
+    keep: &[bool],
+) -> Option<(Vec<(bool, u32)>, FastMap<u32, u32>)> {
+    if ghashes.len() != records.len().checked_mul(8)? {
+        return None;
+    }
+    let (hashes, _) = ghashes.as_chunks::<8>();
+    let mut row = vec![(false, 0); records.len()];
+    let mut function_types = FastMap::default();
+    for (pos, (&record, &flag)) in records.iter().zip(keep).enumerate() {
+        if !flag {
+            continue;
+        }
+        if record.len() < 4 {
+            return None;
+        }
+        let kind = u16::from_le_bytes([record[2], record[3]]);
+        remember_function_type(&mut function_types, kind, pos, record);
+        let is_ipi = is_id_type(kind);
+        let stream = if is_ipi { &index.ipi } else { &index.tpi };
+        let &merged_ti = stream.get(&u64::from_le_bytes(hashes[pos]))?;
+        row[pos] = (is_ipi, merged_ti);
+    }
+    Some((row, function_types))
+}
+
+const GHASH_SHARDS: usize = 64;
+const GHASH_SHARD_SHIFT: u32 = 26;
+const GHASH_LOCAL_MASK: u32 = (1 << GHASH_SHARD_SHIFT) - 1;
+
+#[derive(Clone, Copy)]
+struct GhashItem {
+    oi_ipi: u32,
+    pos: u32,
+    ghash: u64,
+}
+const _: () = assert!(std::mem::size_of::<GhashItem>() == 16);
+
+type GhashBuckets = [Vec<GhashItem>; GHASH_SHARDS];
+type TypeShards = Vec<Vec<(u32, u32)>>;
+type TypeShardsIndex = Vec<Vec<u32>>;
+type UniqueType = (u32, u32, usize);
+type TypeHashIndex = (Vec<u8>, usize, usize);
+
+#[derive(PartialEq, Eq)]
+struct HashedType<'a> {
+    hash: u64,
+    bytes: &'a [u8],
+}
+
+impl std::hash::Hash for HashedType<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+fn remember_function_type(ft: &mut FastMap<u32, u32>, kind: u16, pos: usize, record: &[u8]) {
+    if matches!(kind, 0x1601 | 0x1602)
+        && let Some(ty) = record.get(8..12)
+    {
+        ft.insert(0x1000 + pos as u32, u32::from_le_bytes(ty.try_into().unwrap()));
+    }
+}
+
+fn dedup_type_shards<K: Eq + std::hash::Hash>(
+    chunks: &[GhashBuckets],
+    maps: &mut [Vec<(bool, u32)>],
+    parallel: bool,
+    key: impl Fn(u64, usize, usize) -> K + Sync,
+) -> (TypeShards, TypeShards) {
+    let map_ptrs: Vec<usize> = maps.iter_mut().map(|row| row.as_mut_ptr() as usize).collect();
+    let shard = |s: usize| {
+        let total: usize = chunks.iter().map(|c| c[s].len()).sum();
+        if total == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let est = (total / 8).max(64);
+        let mut seen_tpi =
+            IdentityMap::with_capacity_and_hasher(est, IdentityBuildHasher::default());
+        let mut seen_ipi =
+            IdentityMap::with_capacity_and_hasher(est / 4, IdentityBuildHasher::default());
+        let mut tpi = Vec::new();
+        let mut ipi = Vec::new();
+        for chunk in chunks {
+            for &item in &chunk[s] {
+                let is_ipi = item.oi_ipi >> 31 != 0;
+                let oi = item.oi_ipi & 0x7fff_ffff;
+                let (seen, unique) =
+                    if is_ipi { (&mut seen_ipi, &mut ipi) } else { (&mut seen_tpi, &mut tpi) };
+                let local_id = *seen
+                    .entry(key(item.ghash, oi as usize, item.pos as usize))
+                    .or_insert_with(|| {
+                        let id = unique.len();
+                        assert!(id < (1 << GHASH_SHARD_SHIFT));
+                        unique.push((oi, item.pos));
+                        id as u32
+                    });
+                let tagged = ((s as u32) << GHASH_SHARD_SHIFT) | local_id;
+                // SAFETY: Each kept (oi, pos) occurs in exactly one bucket.
+                unsafe {
+                    (map_ptrs[oi as usize] as *mut (bool, u32))
+                        .add(item.pos as usize)
+                        .write((is_ipi, tagged));
+                }
+            }
+        }
+        (tpi, ipi)
+    };
+    if parallel {
+        pdb_pool().install(|| (0..GHASH_SHARDS).into_par_iter().map(shard).unzip())
+    } else {
+        (0..GHASH_SHARDS).map(shard).unzip()
+    }
+}
+
+fn merge_type_shards(
+    shards: &TypeShards,
+    records: &[Vec<&[u8]>],
+    workers: usize,
+) -> (Vec<UniqueType>, TypeShardsIndex, usize) {
+    let total: usize = shards.iter().map(Vec::len).sum();
+    let mut to_global: TypeShardsIndex = shards.iter().map(|shard| vec![0; shard.len()]).collect();
+    if total == 0 {
+        return (Vec::new(), to_global, 0);
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct Entry {
+        oi: u32,
+        pos: u32,
+        tag: u32,
+        offset: usize,
+    }
+
+    let num_inputs = records.len();
+    let partitions = if total >= 1024 { workers.min(num_inputs).max(1) } else { 1 };
+    let bucket_objects = |c: usize| {
+        let lo = c * num_inputs / partitions;
+        let hi = (c + 1) * num_inputs / partitions;
+        let ranges: [std::ops::Range<usize>; GHASH_SHARDS] = std::array::from_fn(|s| {
+            let shard = &shards[s];
+            let start = shard.partition_point(|&(oi, _)| (oi as usize) < lo);
+            let end = start + shard[start..].partition_point(|&(oi, _)| (oi as usize) < hi);
+            start..end
+        });
+
+        let mut offsets = vec![0; hi - lo + 1];
+        for (shard, range) in shards.iter().zip(&ranges) {
+            for &(oi, _) in &shard[range.clone()] {
+                offsets[oi as usize - lo + 1] += 1;
+            }
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        let mut cursors = offsets[..offsets.len() - 1].to_vec();
+        let mut entries = vec![Entry::default(); offsets[hi - lo]];
+        for (s, (shard, range)) in shards.iter().zip(&ranges).enumerate() {
+            for (local, &(oi, pos)) in shard[range.clone()].iter().enumerate() {
+                let cursor = &mut cursors[oi as usize - lo];
+                let tag = ((s as u32) << GHASH_SHARD_SHIFT) | (range.start + local) as u32;
+                entries[*cursor] = Entry { oi, pos, tag, offset: 0 };
+                *cursor += 1;
+            }
+        }
+
+        let mut bytes = 0;
+        for (input, bounds) in records[lo..hi].iter().zip(offsets.windows(2)) {
+            let row = &mut entries[bounds[0]..bounds[1]];
+            row.sort_unstable_by_key(|entry| entry.pos);
+            for entry in row {
+                entry.offset = bytes;
+                bytes += input[entry.pos as usize].len();
+            }
+        }
+        (ranges, entries, bytes)
+    };
+    let chunks: Vec<_> = if partitions > 1 {
+        pdb_pool().install(|| (0..partitions).into_par_iter().map(bucket_objects).collect())
+    } else {
+        vec![bucket_objects(0)]
+    };
+
+    struct WriteChunk<'a> {
+        entries: Vec<Entry>,
+        dest: &'a mut [std::mem::MaybeUninit<UniqueType>],
+        shard_windows: [(usize, &'a mut [u32]); GHASH_SHARDS],
+        global_base: usize,
+        byte_base: usize,
+    }
+    // Give each partition its own output range and contiguous local IDs from
+    // each shard, in the same order as the input partitions.
+    let mut unique = Vec::with_capacity(total);
+    let mut output = &mut unique.spare_capacity_mut()[..total];
+    let mut remaining: Vec<_> = to_global.iter_mut().map(Vec::as_mut_slice).collect();
+    let mut global_base = 0;
+    let mut byte_base = 0;
+    let mut jobs = Vec::with_capacity(partitions);
+    for (ranges, entries, bytes) in chunks {
+        let count = entries.len();
+        let dest = output.split_off_mut(..count).unwrap();
+        let shard_windows = std::array::from_fn(|s| {
+            let range = &ranges[s];
+            (range.start, remaining[s].split_off_mut(..range.len()).unwrap())
+        });
+        jobs.push(WriteChunk { entries, dest, shard_windows, global_base, byte_base });
+        global_base += count;
+        byte_base += bytes;
+    }
+    let write_chunk = |mut job: WriteChunk<'_>| {
+        for (i, (entry, dst)) in job.entries.into_iter().zip(job.dest).enumerate() {
+            let s = (entry.tag >> GHASH_SHARD_SHIFT) as usize;
+            let local = (entry.tag & GHASH_LOCAL_MASK) as usize;
+            let (start, indices) = &mut job.shard_windows[s];
+            indices[local - *start] = 0x1000 + (job.global_base + i) as u32;
+            dst.write((entry.oi, entry.pos, job.byte_base + entry.offset));
+        }
+    };
+    if partitions > 1 {
+        pdb_pool().install(|| jobs.into_par_iter().for_each(write_chunk));
+    } else {
+        jobs.into_iter().for_each(write_chunk);
+    }
+    // SAFETY: The chunks initialize every slot in the partitioned spare capacity.
+    unsafe { unique.set_len(total) };
+    (unique, to_global, byte_base)
+}
+
+fn materialize_stream(
+    unique: &[UniqueType],
+    total_bytes: usize,
+    records: &[Vec<&[u8]>],
+    maps: &[Vec<(bool, u32)>],
+    workers: usize,
+) -> (Vec<u8>, Option<TypeHashIndex>) {
+    if unique.is_empty() {
+        return (Vec::new(), None);
+    }
+    // Contiguous record extents are aligned if every start and the stream end are.
+    let all_aligned_4 =
+        total_bytes.is_multiple_of(4) && unique.iter().all(|&(_, _, off)| off.is_multiple_of(4));
+    let values = unique.len() * 4;
+    let mut pairs = Vec::new();
+    if all_aligned_4 {
+        for (i, &(oi, pos, off)) in unique.iter().enumerate() {
+            let end = unique.get(i + 1).map_or(total_bytes, |entry| entry.2);
+            // The length field can exclude up to three bytes of alignment padding.
+            if i == 0
+                || (end / 8192 > off / 8192 && {
+                    let rec = records[oi as usize][pos as usize];
+                    let len = 2 + usize::from(u16::from_le_bytes([rec[0], rec[1]]));
+                    (off + len) / 8192 > off / 8192
+                })
+            {
+                pairs.push((0x1000 + i as u32, off as u32));
+            }
+        }
+    }
+    let mut hash = if all_aligned_4 { vec![0; values + pairs.len() * 8] } else { Vec::new() };
+    let mut buf = Vec::<u8>::with_capacity(total_bytes);
+    let mut output = &mut buf.spare_capacity_mut()[..total_bytes];
+    let mut hashes = &mut hash[..if all_aligned_4 { values } else { 0 }];
+    let chunk_size = if workers > 1 && unique.len() >= 1024 {
+        (unique.len() / workers.saturating_mul(4)).clamp(128, 2048)
+    } else {
+        unique.len()
+    };
+    struct CopyChunk<'a> {
+        unique: &'a [UniqueType],
+        bytes: &'a mut [std::mem::MaybeUninit<u8>],
+        hashes: &'a mut [u8],
+    }
+    let mut jobs = Vec::with_capacity(unique.len().div_ceil(chunk_size));
+    for (i, chunk) in unique.chunks(chunk_size).enumerate() {
+        let base = chunk[0].2;
+        let end = unique.get((i + 1) * chunk_size).map_or(total_bytes, |entry| entry.2);
+        let bytes = output.split_off_mut(..end - base).unwrap();
+        let hash_len = if all_aligned_4 { chunk.len() * 4 } else { 0 };
+        let hashes = hashes.split_off_mut(..hash_len).unwrap();
+        jobs.push(CopyChunk { unique: chunk, bytes, hashes });
+    }
+    let copy = |job: CopyChunk<'_>| {
+        let mut framed = true;
+        let base = job.unique[0].2;
+        for (i, &(oi, pos, off)) in job.unique.iter().enumerate() {
+            let src = records[oi as usize][pos as usize];
+            let start = off - base;
+            let dst = job.bytes[start..start + src.len()].write_copy_of_slice(src);
+            rewrite_type_record(dst, &maps[oi as usize]);
+            if all_aligned_4 {
+                let len = 2 + usize::from(u16::from_le_bytes([dst[0], dst[1]]));
+                if len >= 4 && len.next_multiple_of(4) == dst.len() {
+                    let hv = record_hash(&dst[..len]) % 0x0003_FFFF;
+                    job.hashes[i * 4..i * 4 + 4].copy_from_slice(&hv.to_le_bytes());
+                } else {
+                    framed = false;
+                }
+            }
+        }
+        framed
+    };
+    let framed = if jobs.len() > 1 {
+        pdb_pool().install(|| jobs.into_par_iter().map(copy).reduce(|| true, |a, b| a && b))
+    } else {
+        copy(jobs.pop().unwrap())
+    };
+    // SAFETY: The record extents cover exactly the spare capacity being filled.
+    unsafe { buf.set_len(total_bytes) };
+    let hash = (all_aligned_4 && framed).then(|| {
+        for ((index, offset), slot) in
+            pairs.iter().copied().zip(hash[values..].as_chunks_mut::<8>().0)
+        {
+            slot[..4].copy_from_slice(&index.to_le_bytes());
+            slot[4..].copy_from_slice(&offset.to_le_bytes());
+        }
+        (hash, values, pairs.len())
+    });
+    (buf, hash)
+}
+
+/// Merge records selected by dense input-local reachability flags, using
+/// `.debug$H` global type hashes wherever available and byte identity for
+/// objects without hashes.
+pub fn merge_types_ghash(
+    records: &[Vec<&[u8]>],
+    ghashes: &[Option<&[u8]>],
+    keep: &[Vec<bool>],
+) -> TypeStreams {
+    merge_types_ghash_with_workers(records, ghashes, keep, pdb_workers())
+}
+
+fn merge_types_ghash_with_workers(
+    records: &[Vec<&[u8]>],
+    ghashes: &[Option<&[u8]>],
+    keep: &[Vec<bool>],
+    workers: usize,
+) -> TypeStreams {
+    if !ghashes.iter().any(Option::is_some) {
+        return merge_types_pruned_flags(records, keep);
+    }
+
+    let num_inputs = records.len();
+    assert!(num_inputs <= 1 << 31);
+    let hashes_for = |oi| ghashes.get(oi).copied().flatten();
+    let kept = |oi: usize| keep.get(oi).map_or(&[][..], Vec::as_slice);
+    let fallback_inputs: Vec<_> = (0..num_inputs)
+        .filter(|&oi| {
+            hashes_for(oi).is_none() && kept(oi).iter().take(records[oi].len()).any(|&flag| flag)
+        })
+        .collect();
+    let parallel_fallback = workers > 1 && fallback_inputs.len() >= 2;
+
+    let allocate_row = |input: &Vec<&[u8]>| vec![(false, 0); input.len()];
+    let mut maps: Vec<_> = if workers > 1 && num_inputs >= 32 {
+        pdb_pool().install(|| records.par_iter().with_min_len(16).map(allocate_row).collect())
+    } else {
+        records.iter().map(allocate_row).collect()
+    };
+    let mut function_types = vec![FastMap::default(); num_inputs];
+
+    // Pass 1A: Contiguous input chunks preserve canonical (object, position)
+    // order in every shard. Collect function IDs during the same record walk.
+    let chunks = if num_inputs < 64 && !parallel_fallback {
+        1
+    } else {
+        workers.min(GHASH_SHARDS).min(num_inputs).max(1)
+    };
+    let chunk_size = num_inputs.div_ceil(chunks).max(1);
+    let bucket_inputs = |(c, rows): (usize, &mut [FastMap<u32, u32>])| {
+        let lo = c * chunk_size;
+        let mut ghash: GhashBuckets = std::array::from_fn(|_| Vec::new());
+        let mut fallback: GhashBuckets = std::array::from_fn(|_| Vec::new());
+        for (i, ft) in rows.iter_mut().enumerate() {
+            let oi = lo + i;
+            let (hashes, buckets) = match hashes_for(oi) {
+                Some(bytes) => (Some(bytes.as_chunks::<8>().0), &mut ghash),
+                None if parallel_fallback => (None, &mut fallback),
+                None => continue,
+            };
+            for (pos, (&record, &flag)) in records[oi].iter().zip(kept(oi)).enumerate() {
+                if !flag {
+                    continue;
+                }
+                let kind = u16::from_le_bytes([record[2], record[3]]);
+                remember_function_type(ft, kind, pos, record);
+                let ghash =
+                    hashes.map_or_else(|| xxh3::xxh3_64(record), |h| u64::from_le_bytes(h[pos]));
+                let oi_ipi = oi as u32 | (u32::from(is_id_type(kind)) << 31);
+                buckets[(ghash >> 58) as usize].push(GhashItem { oi_ipi, pos: pos as u32, ghash });
+            }
+        }
+        (ghash, fallback)
+    };
+    let (ghash, fallback): (Vec<_>, Vec<_>) = if chunk_size < num_inputs {
+        pdb_pool().install(|| {
+            function_types.par_chunks_mut(chunk_size).enumerate().map(bucket_inputs).unzip()
+        })
+    } else {
+        function_types.chunks_mut(chunk_size).enumerate().map(bucket_inputs).unzip()
+    };
+
+    // Pass 1B: Assign shard-local indices in first-appearance order.
+    let parallel_ghash =
+        workers > 1 && ghash.iter().flat_map(|c| c.iter()).map(Vec::len).sum::<usize>() >= 1024;
+    let (shard_tpi, shard_ipi) =
+        dedup_type_shards(&ghash, &mut maps, parallel_ghash, |hash, _, _| hash);
+    drop(ghash);
+
+    // Pass 2: Restore object/record order and assign the final stream offsets.
+    let merge = |tpi: &TypeShards, ipi: &TypeShards| {
+        let tpi = || merge_type_shards(tpi, records, workers);
+        let ipi = || merge_type_shards(ipi, records, workers);
+        if workers > 1 && num_inputs >= 4 {
+            pdb_pool().install(|| rayon::join(tpi, ipi))
+        } else {
+            (tpi(), ipi())
+        }
+    };
+    let (
+        (mut unique_tpi, tpi_to_global, mut tpi_bytes),
+        (mut unique_ipi, ipi_to_global, mut ipi_bytes),
+    ) = merge(&shard_tpi, &shard_ipi);
+    drop((shard_tpi, shard_ipi));
+
+    // Pass 3: Translate tags without rereading the records.
+    let resolve_row = |row: &mut [(bool, u32)],
+                       oi,
+                       tpi: (&TypeShardsIndex, u32),
+                       ipi: (&TypeShardsIndex, u32)| {
+        for (slot, &flag) in row.iter_mut().zip(kept(oi)) {
+            if flag {
+                let (is_ipi, tag) = *slot;
+                let shard = (tag >> GHASH_SHARD_SHIFT) as usize;
+                let local = (tag & GHASH_LOCAL_MASK) as usize;
+                let (indices, base) = if is_ipi { ipi } else { tpi };
+                *slot = (is_ipi, indices[shard][local] + base);
+            }
+        }
+    };
+    let resolve_ghash = |(oi, row): (usize, &mut Vec<(bool, u32)>)| {
+        if hashes_for(oi).is_some() {
+            resolve_row(row, oi, (&tpi_to_global, 0), (&ipi_to_global, 0));
+        }
+    };
+    if workers > 1 && num_inputs >= 4 {
+        pdb_pool().install(|| maps.par_iter_mut().enumerate().for_each(resolve_ghash));
+    } else {
+        maps.iter_mut().enumerate().for_each(resolve_ghash);
+    }
+    drop((tpi_to_global, ipi_to_global));
+
+    // The fallback domain matches records by bytes and appends its canonical
+    // records after all GHASH records.
+    if parallel_fallback {
+        let (shard_tpi, shard_ipi) =
+            dedup_type_shards(&fallback, &mut maps, true, |hash, oi, pos| HashedType {
+                hash,
+                bytes: records[oi][pos],
+            });
+        drop(fallback);
+        let ((tpi, tpi_indices, tpi_size), (ipi, ipi_indices, ipi_size)) =
+            merge(&shard_tpi, &shard_ipi);
+        let tpi_indices = (&tpi_indices, unique_tpi.len() as u32);
+        let ipi_indices = (&ipi_indices, unique_ipi.len() as u32);
+        pdb_pool().install(|| {
+            maps.par_iter_mut().enumerate().for_each(|(oi, row)| {
+                if hashes_for(oi).is_none() {
+                    resolve_row(row, oi, tpi_indices, ipi_indices);
+                }
+            });
+        });
+        unique_tpi.extend(tpi.into_iter().map(|(oi, pos, off)| (oi, pos, off + tpi_bytes)));
+        unique_ipi.extend(ipi.into_iter().map(|(oi, pos, off)| (oi, pos, off + ipi_bytes)));
+        tpi_bytes += tpi_size;
+        ipi_bytes += ipi_size;
+    } else {
+        let mut seen: FastMap<(bool, &[u8]), u32> = FastMap::default();
+        for oi in fallback_inputs {
+            for (pos, (&record, &flag)) in records[oi].iter().zip(kept(oi)).enumerate() {
+                if !flag {
+                    continue;
+                }
+                let kind = u16::from_le_bytes([record[2], record[3]]);
+                remember_function_type(&mut function_types[oi], kind, pos, record);
+                let ipi = is_id_type(kind);
+                let index = *seen.entry((ipi, record)).or_insert_with(|| {
+                    let (unique, bytes) = if ipi {
+                        (&mut unique_ipi, &mut ipi_bytes)
+                    } else {
+                        (&mut unique_tpi, &mut tpi_bytes)
+                    };
+                    let next = 0x1000 + unique.len() as u32;
+                    unique.push((oi as u32, pos as u32, *bytes));
+                    *bytes += record.len();
+                    next
+                });
+                maps[oi][pos] = (ipi, index);
+            }
+        }
+    }
+
+    // Pass 4: Hash rewritten bytes while materializing the stream bodies.
+    let tpi = || materialize_stream(&unique_tpi, tpi_bytes, records, &maps, workers);
+    let ipi = || materialize_stream(&unique_ipi, ipi_bytes, records, &maps, workers);
+    let ((tpi, tpi_hash), (ipi, ipi_hash)) = if workers > 1 && tpi_bytes > 0 && ipi_bytes > 0 {
+        pdb_pool().install(|| rayon::join(tpi, ipi))
+    } else {
+        (tpi(), ipi())
+    };
+    let tpi_end = if unique_tpi.is_empty() { 0 } else { 0x1000 + unique_tpi.len() as u32 };
+    let ipi_end = if unique_ipi.is_empty() { 0 } else { 0x1000 + unique_ipi.len() as u32 };
+    if std::env::var_os("MOLD_PDB_PARTS").is_some() {
+        mold_common::notice!(
+            "mold-link: types (ghash): tpi={} B ({} recs) ipi={} B ({} recs)",
+            tpi.len(),
+            unique_tpi.len(),
+            ipi.len(),
+            unique_ipi.len(),
+        );
+    }
+    TypeStreams { tpi, ipi, tpi_end, ipi_end, maps, function_types, tpi_hash, ipi_hash }
+}
+
+/// Merge records selected by dense input-local reachability flags.
+pub fn merge_types_pruned_flags(records: &[Vec<&[u8]>], keep: &[Vec<bool>]) -> TypeStreams {
     let mut out = TypeStreams { maps: Vec::new(), ..Default::default() };
-    let mut seen: std::collections::HashMap<&[u8], u32> = std::collections::HashMap::new();
+    let total_records: usize = records.iter().map(Vec::len).sum();
+    let mut seen: FastMap<&[u8], u32> =
+        FastMap::with_capacity_and_hasher(total_records / 4, Default::default());
+    let mut unique: Vec<(usize, usize, bool)> = Vec::new();
+    let (mut tpi_bytes, mut ipi_bytes) = (0usize, 0usize);
     // First pass: give every distinct record an index, in the order they first
     // appear. Identical records share one index, which is what shifts the later
     // numbers the way `lld-link`'s do.
     for (input_index, input) in records.iter().enumerate() {
-        let empty = std::collections::HashSet::new();
-        let keep = keep.get(input_index).unwrap_or(&empty);
+        let keep = keep.get(input_index).map_or(&[][..], Vec::as_slice);
         let mut map = Vec::with_capacity(input.len());
-        let mut function_types = HashMap::new();
+        let mut function_types = FastMap::default();
         for (position, record) in input.iter().enumerate() {
-            if !keep.contains(&position) {
+            if !keep.get(position).copied().unwrap_or(false) {
                 // A record nothing kept cites still takes a slot, so the map
                 // stays aligned with the object's own numbering.
                 map.push((false, 0));
@@ -269,6 +956,12 @@ pub fn merge_types_pruned(
             }
             let ipi = is_id_type(kind);
             let index = *seen.entry(*record).or_insert_with(|| {
+                unique.push((input_index, position, ipi));
+                if ipi {
+                    ipi_bytes += record.len();
+                } else {
+                    tpi_bytes += record.len();
+                }
                 let next = if ipi {
                     if out.ipi_end == 0 { 0x1000 } else { out.ipi_end }
                 } else if out.tpi_end == 0 {
@@ -292,41 +985,25 @@ pub fn merge_types_pruned(
     // object's records name each other by the object's own numbers, so leaving
     // them made `llvm-pdbutil dump --symbols` crash even when the symbol
     // records had already been rewritten (段階4-B-xxxiv).
-    // Keyed on the object's own bytes: an identical record reaching here a
-    // second time was already emitted under its shared index, so no copy is
-    // needed to notice that (段階4-TYPES2).
-    let mut written: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
-    // Measuring only: how many records become byte-identical *after* their
-    // interior indices are rewritten. Those are duplicates the first pass
-    // cannot see, and `lld-link`'s type table merges them (段階4-TPISIZE).
-    let mut bodies: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    out.tpi = Vec::with_capacity(tpi_bytes);
+    out.ipi = Vec::with_capacity(ipi_bytes);
+    let measure_parts = std::env::var_os("MOLD_PDB_PARTS").is_some();
+    let mut bodies: FastSet<Vec<u8>> = FastSet::default();
     let mut late_duplicates = 0usize;
     let mut late_bytes = 0usize;
-    for (input_index, (input, map)) in records.iter().zip(&out.maps).enumerate() {
-        let empty = std::collections::HashSet::new();
-        let keep = keep.get(input_index).unwrap_or(&empty);
-        for (position, record) in input.iter().enumerate() {
-            if !keep.contains(&position) {
-                continue;
-            }
-            if !written.insert(*record) {
-                continue; // Already emitted under its shared index.
-            }
-            let mut copy = record.to_vec();
-            rewrite_type_record(&mut copy, map);
-            if !bodies.insert(copy.clone()) {
-                late_duplicates += 1;
-                late_bytes += copy.len();
-            }
-            if is_id_type(u16::from_le_bytes([copy[2], copy[3]])) {
-                out.ipi.extend_from_slice(&copy);
-            } else {
-                out.tpi.extend_from_slice(&copy);
-            }
+    for (input_index, position, ipi) in unique {
+        let record = records[input_index][position];
+        let dst = if ipi { &mut out.ipi } else { &mut out.tpi };
+        let start = dst.len();
+        dst.extend_from_slice(record);
+        rewrite_type_record(&mut dst[start..], &out.maps[input_index]);
+        if measure_parts && !bodies.insert(dst[start..].to_vec()) {
+            late_duplicates += 1;
+            late_bytes += record.len();
         }
     }
-    if std::env::var_os("MOLD_PDB_PARTS").is_some() {
-        eprintln!(
+    if measure_parts {
+        mold_common::notice!(
             "mold-link: types: tpi={} B ipi={} B records={} post-rewrite duplicates={} ({} B)",
             out.tpi.len(),
             out.ipi.len(),
@@ -594,24 +1271,39 @@ fn rewrite_type_record(record: &mut [u8], map: &[(bool, u32)]) {
 /// first record and for every record that carries the table past an 8 KiB
 /// boundary -- which is why a small stream has exactly one pair (段階4-B-TPIHASH).
 fn type_hash_index(body: &[u8]) -> (Vec<u8>, usize, usize) {
-    let mut out = Vec::new();
     let mut pairs = Vec::new();
+    let mut record_slices = Vec::new();
     let mut at = 0usize;
-    let mut count = 0u32;
     while at + 4 <= body.len() {
         let len = u16::from_le_bytes([body[at], body[at + 1]]) as usize;
         if len < 2 || at + 2 + len > body.len() {
             break;
         }
-        let record = &body[at..at + 2 + len];
-        put32(&mut out, record_hash(record) % 0x0003_FFFF);
-        if count == 0 || (at + record.len()) / 8192 > at / 8192 {
+        let len = 2 + len;
+        let count = record_slices.len() as u32;
+        if count == 0 || (at + len) / 8192 > at / 8192 {
             pairs.push((0x1000 + count, at as u32));
         }
-        count += 1;
-        at += record.len().next_multiple_of(4);
+        record_slices.push((at, len));
+        at += len.next_multiple_of(4);
     }
-    let values = out.len();
+    let values = record_slices.len() * 4;
+    let mut out = Vec::with_capacity(values + pairs.len() * 8);
+    let hash =
+        |&(start, len): &(usize, usize)| record_hash(&body[start..start + len]) % 0x0003_FFFF;
+    if pdb_workers() > 1 && record_slices.len() >= 4096 {
+        out.resize(values, 0);
+        pdb_pool().install(|| {
+            out.par_chunks_exact_mut(4)
+                .zip(record_slices.par_iter())
+                .with_min_len(256)
+                .for_each(|(slot, record)| slot.copy_from_slice(&hash(record).to_le_bytes()));
+        });
+    } else {
+        for record in &record_slices {
+            put32(&mut out, hash(record));
+        }
+    }
     for (index, offset) in pairs {
         put32(&mut out, index);
         put32(&mut out, offset);
@@ -682,8 +1374,8 @@ fn set_type_hash(stream: &mut [u8], index: u16, values: usize, pairs: usize) {
     }
 }
 
-fn type_stream(body: &[u8], end: u32) -> Vec<u8> {
-    let mut out = Vec::new();
+fn type_header(body: &[u8], end: u32) -> [u8; 56] {
+    let mut out = Vec::with_capacity(56);
     put32(&mut out, 20040203); // V80.
     put32(&mut out, 56); // HeaderSize.
     put32(&mut out, 0x1000); // TypeIndexBegin: below this, indices are reserved.
@@ -700,41 +1392,55 @@ fn type_stream(body: &[u8], end: u32) -> Vec<u8> {
     for _ in 0..6 {
         put32(&mut out, 0); // The three offset and length pairs.
     }
-    debug_assert_eq!(out.len(), 56);
-    out.extend_from_slice(body); // The records themselves.
-    out
+    out.try_into().unwrap()
 }
 
-/// The symbol part of a module stream: the signature word, then the records.
-/// A record's length word covers its kind word and its contents but not itself,
-/// and the whole record -- length word included -- sits on a 4-byte boundary:
-/// `lld-link`'s `S_OBJNAME` is `size = 72` for both a 61- and a 62-character
-/// path. Rounding to 2 bytes instead left odd-length paths misaligned and
-/// `llvm-pdbutil dump --symbols` reported "the stream is too short to perform
-/// the requested operation" (段階4-B-xix).
-fn symbol_part(module: &Module<'_>) -> Vec<u8> {
-    let mut out = Vec::new();
-    put32(&mut out, 4); // The only signature ever observed.
+#[cfg(test)]
+fn type_stream(body: &[u8], end: u32) -> Vec<u8> {
+    [type_header(body, end).as_slice(), body].concat()
+}
+
+/// Exact byte length of `symbol_part(module)` without allocating or copying.
+#[inline]
+fn symbol_part_len(module: &Module<'_>) -> usize {
+    if !module.symbols.is_empty() {
+        4 + module.symbols.len()
+    } else {
+        4 + (module.name.len() + 9).next_multiple_of(4)
+    }
+}
+
+/// Appends the symbol part of a module stream into `out` and fixes scope links.
+#[cfg(test)]
+fn write_symbol_part(module: &Module<'_>, out: &mut Vec<u8>) {
+    let start = out.len();
+    put32(out, 4); // The only signature ever observed.
     if !module.symbols.is_empty() {
         out.extend_from_slice(&module.symbols);
         // The scopes are tied once the records sit at their final offsets:
         // the copy may have dropped whole procedures and padding was added
         // (段階3-RUSTPDB).
-        fix_scope_links(&mut out);
-        return out;
+        fix_scope_links_body(&mut out[start + 4..]);
+        return;
     }
     let name = module.name;
     let whole = (name.len() + 9).next_multiple_of(4); // length word + kind + body
     let content = whole - 2;
-    put16(&mut out, content as u16);
-    put16(&mut out, S_OBJNAME);
-    put32(&mut out, 0); // The signature field of the record itself.
+    put16(out, content as u16);
+    put16(out, S_OBJNAME);
+    put32(out, 0); // The signature field of the record itself.
     out.extend_from_slice(name.as_bytes());
     out.push(0);
-    while out.len() < 4 + 2 + content {
+    while out.len() < start + 4 + 2 + content {
         out.push(0);
     }
-    debug_assert_eq!(out.len(), 4 + 2 + content);
+    debug_assert_eq!(out.len(), start + 4 + 2 + content);
+}
+
+#[cfg(test)]
+fn symbol_part(module: &Module<'_>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(symbol_part_len(module));
+    write_symbol_part(module, &mut out);
     out
 }
 
@@ -744,28 +1450,19 @@ fn symbol_part(module: &Module<'_>) -> Vec<u8> {
 /// puts that last word after the line info, and `llvm-pdbutil` reads it even
 /// when the stream ends here -- leaving it out made `dump --symbols` crash with
 /// an access violation (0xC0000005) rather than report an error.
-fn module_stream(module: &Module<'_>, local: &HashMap<u32, u32>) -> Vec<u8> {
-    let mut out = symbol_part(module);
-    // The line subsections are held back again. The type and id streams are now
-    // written and read (`--types` 4 records, `--ids` 8, same sizes as
-    // `lld-link`), and with them in place the module stream walks -- but
-    // declaring the lines brings the access violation back on every fixture
-    // (`%TEMP%\mold-c13open-*`), so a defect remains in the line information
-    // itself, not in the type indices (段階4-B-xxxv).
-    // The line subsections are held back: with them declared the module stream
-    // is **byte-identical to `lld-link`'s** (552 B, no differing byte) and every
-    // dump still crashes, so the defect is in the parts of the PDB outside the
-    // module stream -- the DBI's other substreams (`SectionMap` is 4 B here and
-    // 84 B in `lld-link`, `SectionContribution` 88 B vs 144 B) and the streams
-    // `lld-link` adds (globals and the hash streams). `LINES` below also gates
-    // `C13ByteSize`, so the two cannot drift apart. 段階4-B-xxxv.
-    if LINES && module.source_file_count > 0 {
-        // A PDB module names its files through `/names`, so the offsets the
-        // object's checksum table carried have to be re-pointed on the way in
-        // (段階4-B-xxxv).
-        let mut body = module.lines.clone();
-        rewrite_name_offsets(&mut body, local);
-        out.extend_from_slice(&body);
+#[cfg(test)]
+fn module_stream<S: std::hash::BuildHasher>(
+    module: &Module<'_>,
+    local: &HashMap<u32, u32, S>,
+) -> Vec<u8> {
+    let sym_len = symbol_part_len(module);
+    let line_len = if LINES && module.source_file_count > 0 { module.lines.len() } else { 0 };
+    let mut out = Vec::with_capacity(sym_len + line_len + 4);
+    write_symbol_part(module, &mut out);
+    if line_len > 0 {
+        let lines_start = out.len();
+        out.extend_from_slice(&module.lines);
+        rewrite_name_offsets(&mut out[lines_start..], local);
     }
     put32(&mut out, 0); // GlobalRefsSize: no global references.
     out
@@ -776,8 +1473,13 @@ fn module_stream(module: &Module<'_>, local: &HashMap<u32, u32>) -> Vec<u8> {
 /// `lld-link` keeps the framing (measured in 段階4-B-xxviii), so the byte count
 /// of the result is what `C13ByteSize` has to report.
 pub fn copy_line_sections(bytes: &[u8], dest: &mut Vec<u8>) -> Vec<RecordMap> {
+    let Ok(subs) = subsections(bytes) else { return Vec::new() };
+    copy_line_sections_from_subs(&subs, dest)
+}
+
+/// Same as `copy_line_sections`, reusing pre-parsed `.debug$S` subsections.
+pub fn copy_line_sections_from_subs(subs: &[Subsection<'_>], dest: &mut Vec<u8>) -> Vec<RecordMap> {
     let mut maps = Vec::new();
-    let Ok(subs) = subsections(bytes) else { return maps };
     for sub in subs {
         if sub.kind != crate::coff::CV_SECTION_LINES
             && sub.kind != crate::coff::CV_SECTION_COUNTED_TABLE
@@ -802,54 +1504,77 @@ pub fn copy_line_sections(bytes: &[u8], dest: &mut Vec<u8>) -> Vec<RecordMap> {
     maps
 }
 
+fn mod_info_len(module: &Module<'_>) -> usize {
+    64 + module.name.len() + 1 + module.obj_name.len() + 1
+}
+
 /// One `ModInfo` record: the fixed 64 bytes and the two names. The nested
 /// section contribution describes the first range the object contributed; the
 /// full list is in its own substream.
-fn mod_info_record(module: &Module<'_>, stream: u16, index: usize) -> Vec<u8> {
+fn write_mod_info_record(out: &mut [u8], module: &Module<'_>, stream: u16, index: usize) {
     let named = if module.has_debug_info { stream } else { u16::MAX };
-    let symbols = if module.has_debug_info { symbol_part(module).len() as u32 } else { 0 };
-    let mut out = Vec::new();
-    put32(&mut out, 0); // Unused1.
-    // The synthetic module's nested contribution says "there is none":
-    // `lld-link` writes 0xffff for the section, 0xffffffff for the length and
-    // 0xffff for the module index there, and keeps the real rows in the section
-    // contributions substream alone (段階4-B-xxxv).
+    let symbols = if module.has_debug_info { symbol_part_len(module) as u32 } else { 0 };
+    // The synthetic module leaves its nested contribution absent and puts its
+    // real rows in the section contributions substream.
     let linker = module.obj_name.is_empty();
     let first = module.contributions.first();
-    put16(&mut out, if linker { u16::MAX } else { first.map_or(0, |c| c.section) });
-    put16(&mut out, 0); // Padding1.
-    put32(&mut out, if linker { 0 } else { first.map_or(0, |c| c.offset) });
-    put32(&mut out, if linker { u32::MAX } else { first.map_or(0, |c| c.length) });
-    put32(&mut out, if linker { 0 } else { first.map_or(0, |c| c.characteristics) });
-    put16(&mut out, if linker { u16::MAX } else { index as u16 }); // ModuleIndex.
-    put16(&mut out, 0); // Padding2.
-    // The nested contribution carries the same checksum as the module's first
-    // row in the contributions substream (`setFirstSectionContrib` in lld,
-    // 段階4-B-VERREC).
-    put32(&mut out, if linker { 0 } else { first.map_or(0, |c| c.data_crc) }); // DataCrc.
-    put32(&mut out, 0); // RelocCrc.
-    put16(&mut out, 0); // Flags.
-    put16(&mut out, named); // ModuleSymStream.
-    put32(&mut out, symbols); // SymByteSize.
-    put32(&mut out, 0); // C11ByteSize: only C13 is written.
-    // C13ByteSize has to describe the bytes actually written below: declaring a
-    // count while the line subsections are withheld leaves the DBI pointing past
-    // the stream, which is how three integration tests failed once (段階4-B-xxxv).
-    put32(
-        &mut out,
-        if LINES && module.source_file_count > 0 { module.lines.len() as u32 } else { 0 },
-    );
-    put16(&mut out, module.source_file_count); // SourceFileCount.
-    put16(&mut out, 0); // Padding.
-    put32(&mut out, 0); // Unused2.
-    put32(&mut out, 0); // SourceFileNameIndex.
-    put32(&mut out, 0); // PdbFilePathNameIndex.
-    debug_assert_eq!(out.len(), 64);
-    out.extend_from_slice(module.name.as_bytes());
-    out.push(0);
-    out.extend_from_slice(module.obj_name.as_bytes());
-    out.push(0);
+    let fields = [
+        0, // Unused1.
+        if linker { u16::MAX } else { first.map_or(0, |c| c.section) } as u32,
+        if linker { 0 } else { first.map_or(0, |c| c.offset) },
+        if linker { u32::MAX } else { first.map_or(0, |c| c.length) },
+        if linker { 0 } else { first.map_or(0, |c| c.characteristics) },
+        if linker { u16::MAX } else { index as u16 } as u32, // ModuleIndex.
+        if linker { 0 } else { first.map_or(0, |c| c.data_crc) },
+        0,                                 // RelocCrc.
+        u32::from(named) << 16,            // Flags and ModuleSymStream.
+        symbols,                           // SymByteSize.
+        0,                                 // C11ByteSize.
+        module_lines(module).len() as u32, // C13ByteSize.
+        u32::from(module.source_file_count),
+        0, // Unused2.
+        0, // SourceFileNameIndex.
+        0, // PdbFilePathNameIndex.
+    ];
+    for (slot, field) in out[..64].as_chunks_mut::<4>().0.iter_mut().zip(fields) {
+        *slot = field.to_le_bytes();
+    }
+    let obj_name_at = 64 + module.name.len() + 1;
+    out[64..obj_name_at - 1].copy_from_slice(module.name.as_bytes());
+    out[obj_name_at..obj_name_at + module.obj_name.len()]
+        .copy_from_slice(module.obj_name.as_bytes());
+}
+
+#[cfg(test)]
+fn mod_info_record(module: &Module<'_>, stream: u16, index: usize) -> Vec<u8> {
+    let mut out = vec![0; mod_info_len(module)];
+    write_mod_info_record(&mut out, module, stream, index);
     out
+}
+
+fn mod_info_stream(modules: &[Module<'_>]) -> (Vec<u8>, usize) {
+    let mut len = 0;
+    let mut next_stream = FIRST_MODULE_STREAM;
+    let plan: Vec<_> = modules
+        .iter()
+        .map(|module| {
+            let record_len = mod_info_len(module).next_multiple_of(4);
+            let stream = next_stream as u16;
+            next_stream += usize::from(module.has_debug_info);
+            len += record_len;
+            (record_len, stream)
+        })
+        .collect();
+    let mut out = vec![0; len];
+    let mut remaining = out.as_mut_slice();
+    let jobs: Vec<_> = plan
+        .into_iter()
+        .map(|(len, stream)| (remaining.split_off_mut(..len).unwrap(), stream))
+        .collect();
+    jobs.into_par_iter().zip(modules).enumerate().for_each(|(index, ((out, stream), module))| {
+        write_mod_info_record(out, module, stream, index);
+    });
+    (out, next_stream)
 }
 
 /// The EC substream. `lld-link` puts the path of the PDB itself here, behind a
@@ -886,8 +1611,8 @@ struct DbiParts {
 
 /// The DBI stream: the 64-byte header naming its substreams. A stream index of
 /// -1 means the thing it would name is absent.
-fn dbi_stream(parts: &DbiParts, symbol_records: u16, globals: u16, publics: u16) -> Vec<u8> {
-    let mut out = Vec::new();
+fn dbi_header(parts: &DbiParts, symbol_records: u16, globals: u16, publics: u16) -> [u8; 64] {
+    let mut out = Vec::with_capacity(64);
     put32(&mut out, u32::MAX); // VersionSignature: seen as -1 everywhere.
     put32(&mut out, 19990903); // VersionHeader: V70.
     put32(&mut out, 1); // Age: equal to the PDB stream's.
@@ -908,17 +1633,31 @@ fn dbi_stream(parts: &DbiParts, symbol_records: u16, globals: u16, publics: u16)
     put16(&mut out, 0); // Flags.
     put16(&mut out, IMAGE_FILE_MACHINE_AMD64); // Machine: 0x8664 for x64.
     put32(&mut out, 0); // Padding.
-    debug_assert_eq!(out.len(), 64);
-    // The order the substreams follow the header in is the order their lengths
-    // are declared in, with the optional debug header last -- which is where
-    // `lld-link`'s sits (measured: its last twenty-two bytes are its eleven
-    // stream indices).
-    out.extend_from_slice(&parts.mod_info);
-    out.extend_from_slice(&parts.contributions);
-    out.extend_from_slice(&parts.section_map);
-    out.extend_from_slice(&parts.file_info);
-    out.extend_from_slice(&parts.ec);
-    out.extend_from_slice(&parts.optional_header);
+
+    out.try_into().unwrap()
+}
+
+impl DbiParts {
+    fn as_slices(&self) -> [&[u8]; 6] {
+        // The optional debug header follows the EC substream on disk.
+        [
+            &self.mod_info,
+            &self.contributions,
+            &self.section_map,
+            &self.file_info,
+            &self.ec,
+            &self.optional_header,
+        ]
+    }
+}
+
+#[cfg(test)]
+fn dbi_stream(parts: &DbiParts, symbol_records: u16, globals: u16, publics: u16) -> Vec<u8> {
+    let header = dbi_header(parts, symbol_records, globals, publics);
+    let mut out = header.to_vec();
+    for part in parts.as_slices() {
+        out.extend_from_slice(part);
+    }
     out
 }
 
@@ -929,52 +1668,116 @@ fn dbi_stream(parts: &DbiParts, symbol_records: u16, globals: u16, publics: u16)
 /// LLVM, named for the jam test suite (`llvm/include/llvm/Support/CRC.h`,
 /// 段階4-B-VS-CROSS).
 pub fn jam_crc(bytes: &[u8]) -> u32 {
-    const fn table() -> [u32; 256] {
-        let mut table = [0u32; 256];
-        let mut index = 0usize;
-        while index < 256 {
-            let mut crc = index as u32;
-            let mut bit = 0;
-            while bit < 8 {
-                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
-                bit += 1;
-            }
-            table[index] = crc;
-            index += 1;
-        }
-        table
-    }
-    const TABLE: [u32; 256] = table();
-    let mut crc = 0u32;
-    for byte in bytes {
-        crc = TABLE[((crc ^ *byte as u32) & 0xff) as usize] ^ (crc >> 8);
-    }
-    crc
+    jam_crc32(bytes)
+}
+
+fn jam_crc32(bytes: &[u8]) -> u32 {
+    !zlib_rs::crc32::crc32(u32::MAX, bytes)
 }
 
 fn contribution_stream(modules: &[Module<'_>]) -> Vec<u8> {
     // `lld-link` lists the rows by image section and then by offset within it,
     // not by module, so two compilands sharing a section interleave there
     // (measured on a two-compiland link, 段階4-B-xxxv).
-    let mut rows: Vec<(u16, &Contribution)> = Vec::new();
-    for (index, module) in modules.iter().enumerate() {
+    // Bucket by `c.section` (typically <20 sections), sort each bucket in
+    // parallel preserving input tie-break order via `seq`, and write into a
+    // single pre-sized buffer.
+    let mut max_sec = 0usize;
+    let mut total = 0usize;
+    for module in modules {
+        total += module.contributions.len();
         for c in &module.contributions {
-            rows.push((index as u16, c));
+            max_sec = max_sec.max(c.section as usize);
         }
     }
-    rows.sort_by_key(|(_, c)| (c.section, c.offset));
-    let mut out = Vec::new();
+    if total == 0 {
+        let mut out = Vec::with_capacity(4);
+        put32(&mut out, SECTION_CONTRIBUTION_VERSION);
+        return out;
+    }
+    let mut buckets: Vec<Vec<(u32, u32, u16, Contribution)>> =
+        (0..=max_sec).map(|_| Vec::new()).collect();
+    let mut seq = 0u32;
+    for (index, module) in modules.iter().enumerate() {
+        let mod_idx = index as u16;
+        for &c in &module.contributions {
+            buckets[c.section as usize].push((c.offset, seq, mod_idx, c));
+            seq += 1;
+        }
+    }
+    let workers = pdb_workers();
+    if workers > 1 && total >= 4096 {
+        pdb_pool().install(|| {
+            rayon::scope(|scope| {
+                for bucket in &mut buckets {
+                    if bucket.len() >= 1024 {
+                        scope.spawn(move |_| {
+                            bucket.sort_unstable_by_key(|&(off, s, _, _)| (off, s));
+                        });
+                    } else if bucket.len() > 1 {
+                        bucket.sort_unstable_by_key(|&(off, s, _, _)| (off, s));
+                    }
+                }
+            });
+        });
+    } else {
+        for bucket in &mut buckets {
+            bucket.sort_unstable_by_key(|&(off, s, _, _)| (off, s));
+        }
+    }
+    let out_len = 4 + total * 28;
+    let mut out = Vec::with_capacity(out_len);
     put32(&mut out, SECTION_CONTRIBUTION_VERSION);
-    for (index, c) in rows {
-        put16(&mut out, c.section);
-        put16(&mut out, 0); // Padding1.
-        put32(&mut out, c.offset);
-        put32(&mut out, c.length);
-        put32(&mut out, c.characteristics);
-        put16(&mut out, index); // ModuleIndex.
-        put16(&mut out, 0); // Padding2.
-        put32(&mut out, c.data_crc); // DataCrc.
-        put32(&mut out, 0); // RelocCrc.
+    // Compute byte base per non-empty bucket and serialize in parallel.
+    let mut bases = Vec::with_capacity(buckets.len());
+    let mut cur = 4usize;
+    for bucket in &buckets {
+        bases.push(cur);
+        cur += bucket.len() * 28;
+    }
+    debug_assert_eq!(cur, out_len);
+    // SAFETY: Every byte in `4..out_len` is written below in disjoint slices.
+    unsafe {
+        out.set_len(out_len);
+    }
+    let out_ptr = out.as_mut_ptr() as usize;
+    let write_bucket = |bucket: &[(u32, u32, u16, Contribution)], base: usize| {
+        for (i, &(_, _, index, c)) in bucket.iter().enumerate() {
+            let mut row = [0u8; 28];
+            row[0..2].copy_from_slice(&c.section.to_le_bytes());
+            row[4..8].copy_from_slice(&c.offset.to_le_bytes());
+            row[8..12].copy_from_slice(&c.length.to_le_bytes());
+            row[12..16].copy_from_slice(&c.characteristics.to_le_bytes());
+            row[16..18].copy_from_slice(&index.to_le_bytes());
+            row[20..24].copy_from_slice(&c.data_crc.to_le_bytes());
+            // SAFETY: `[base + i*28 .. base + (i+1)*28]` is disjoint per bucket and entry.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    row.as_ptr(),
+                    (out_ptr as *mut u8).add(base + i * 28),
+                    28,
+                );
+            }
+        }
+    };
+    if workers > 1 && total >= 4096 {
+        pdb_pool().install(|| {
+            rayon::scope(|scope| {
+                for (bucket, &base) in buckets.iter().zip(&bases) {
+                    if bucket.len() >= 1024 {
+                        scope.spawn(move |_| write_bucket(bucket, base));
+                    } else if !bucket.is_empty() {
+                        write_bucket(bucket, base);
+                    }
+                }
+            });
+        });
+    } else {
+        for (bucket, &base) in buckets.iter().zip(&bases) {
+            if !bucket.is_empty() {
+                write_bucket(bucket, base);
+            }
+        }
     }
     out
 }
@@ -1029,22 +1832,22 @@ fn section_map_stream(headers: &[u8]) -> Vec<u8> {
 /// sits at offset 2 while an object's own table puts it at 1 -- and each
 /// module's checksum offset is rewritten to the shared table's (段階4-B-VERREC:
 /// keeping one empty string left a single byte differing from `lld-link`).
-fn names_stream(names: &[String]) -> (Vec<u8>, HashMap<String, u32>) {
-    let mut region: Vec<u8> = vec![0, 0];
-    let mut offsets: HashMap<String, u32> = HashMap::new();
-    for name in names {
+fn encode_names(names: &[&str]) -> (Vec<u8>, Vec<u32>) {
+    let mut region = Vec::with_capacity(2 + names.iter().map(|name| name.len() + 1).sum::<usize>());
+    region.extend_from_slice(&[0, 0]);
+    let mut ids: Vec<u32> = Vec::with_capacity(names.len() + 1);
+    ids.push(1);
+    for &s in names {
         let at = region.len() as u32;
-        region.extend_from_slice(name.as_bytes());
+        region.extend_from_slice(s.as_bytes());
         region.push(0);
-        offsets.insert(name.clone(), at);
+        ids.push(at);
     }
     // The ids the table holds: the empty string at offset 1 and every name.
     // The reader scans the whole array, so the slots do not have to match a
     // hash function -- only the values do.
-    let mut ids: Vec<u32> = vec![1];
-    ids.extend(names.iter().filter_map(|name| offsets.get(name).copied()));
     let buckets = ids.len().next_power_of_two().max(4);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(12 + region.len() + 4 + buckets * 4 + 4);
     put32(&mut out, 0xEFFE_EFFE); // `lld-link`'s own first word, measured.
     put32(&mut out, 1);
     put32(&mut out, region.len() as u32);
@@ -1054,31 +1857,60 @@ fn names_stream(names: &[String]) -> (Vec<u8>, HashMap<String, u32>) {
         put32(&mut out, ids.get(slot).copied().unwrap_or(0));
     }
     put32(&mut out, ids.len() as u32); // NameCount
-    (out, offsets)
+    (out, ids)
+}
+
+/// Borrows the names from the encoded stream so module symbol and line buffers
+/// can be prepared in place without borrowing the input modules for lookups.
+fn encoded_name_offsets<'a>(bytes: &'a [u8], ids: &[u32]) -> FastMap<&'a str, u32> {
+    let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let region = &bytes[12..12 + len as usize];
+    let mut offsets = FastMap::with_capacity_and_hasher(ids.len() - 1, Default::default());
+    for (&start, end) in ids[1..].iter().zip(ids.iter().copied().skip(2).chain([len])) {
+        let name = std::str::from_utf8(&region[start as usize..end as usize - 1]).unwrap();
+        offsets.insert(name, start);
+    }
+    offsets
+}
+
+#[cfg(test)]
+fn names_stream<'a>(names: &[&'a str]) -> (Vec<u8>, FastMap<&'a str, u32>) {
+    let (bytes, ids) = encode_names(names);
+    let offsets = names.iter().copied().zip(ids.into_iter().skip(1)).collect();
+    (bytes, offsets)
 }
 
 /// The offsets the names of a source-names (`0xf3`) table sit at: an object's
 /// checksum entries point into this run, and the table opens with an empty
 /// string (measured on `two.obj`: the first name sits at offset 1).
-pub fn file_name_offsets(names: &[String]) -> Vec<u32> {
+pub fn file_name_offsets<N: AsRef<str>>(names: &[N]) -> Vec<u32> {
     let mut at = 1u32;
     names
         .iter()
         .map(|name| {
             let offset = at;
-            at += name.len() as u32 + 1;
+            at += name.as_ref().len() as u32 + 1;
             offset
         })
         .collect()
 }
 
 /// What each offset in one object's own name table means inside `/names`.
-fn local_name_map(names: &[String], global: &HashMap<String, u32>) -> HashMap<u32, u32> {
-    let mut map = HashMap::new();
-    for (offset, name) in file_name_offsets(names).into_iter().zip(names) {
-        if let Some(at) = global.get(name) {
-            map.insert(offset, *at);
+#[cfg(test)]
+fn local_name_map<N, K, S>(names: &[N], global: &HashMap<K, u32, S>) -> FastMap<u32, u32>
+where
+    N: AsRef<str>,
+    K: std::borrow::Borrow<str> + Eq + std::hash::Hash,
+    S: std::hash::BuildHasher,
+{
+    let mut map = FastMap::with_capacity_and_hasher(names.len(), Default::default());
+    let mut offset = 1u32;
+    for name in names {
+        let s = name.as_ref();
+        if let Some(&at) = global.get(s) {
+            map.insert(offset, at);
         }
+        offset += s.len() as u32 + 1;
     }
     map
 }
@@ -1086,7 +1918,7 @@ fn local_name_map(names: &[String], global: &HashMap<String, u32>) -> HashMap<u3
 /// Moves the file-name offsets inside a copied counted-table (`0xf4`) run: a
 /// PDB module names its files through `/names`, not through the object's own
 /// table, so every entry has to be re-pointed (段階4-B-xxxv).
-fn rewrite_name_offsets(body: &mut [u8], map: &HashMap<u32, u32>) {
+fn rewrite_name_offsets<S: std::hash::BuildHasher>(body: &mut [u8], map: &HashMap<u32, u32, S>) {
     let mut at = 0usize;
     while at + 8 <= body.len() {
         let kind = u32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
@@ -1133,18 +1965,20 @@ fn rewrite_name_offsets(body: &mut [u8], map: &HashMap<u32, u32>) {
     }
 }
 
-/// One free block map: a bit per block, set where the block is free. Both
-/// copies of the file hold the same bits, since it is written in one pass.
-fn free_block_map(blocks: usize) -> Vec<u8> {
-    let mut out = vec![0xffu8; BLOCK];
-    for block in 0..blocks {
-        if block / 8 < BLOCK {
-            out[block / 8] &= !(1 << (block % 8));
-        }
-    }
-    out
+fn is_fpm_block(block: usize, block_size: usize) -> bool {
+    matches!(block % block_size, 1 | 2)
 }
 
+fn alloc_block(next: &mut usize, block_size: usize) -> u32 {
+    while is_fpm_block(*next, block_size) {
+        *next += 1;
+    }
+    let block = *next as u32;
+    *next += 1;
+    block
+}
+
+#[derive(Clone, Copy)]
 pub struct PublicSymbol<'a> {
     pub name: &'a [u8],
     pub section: u16,
@@ -1162,7 +1996,7 @@ pub fn build(
     age: u32,
     signature: u32,
     pdb_path: &str,
-    mut modules: Vec<Module<'_>>,
+    modules: Vec<Module<'_>>,
     section_headers: &[u8],
     prov: &Provenance<'_>,
     types: &TypeStreams,
@@ -1177,278 +2011,842 @@ pub fn build(
     // the linker's `pdb_build` row (段階4-PDBBUILD). None keeps the timing out.
     timings: Option<&mold_common::perf::TimerHandle>,
 ) -> (Vec<u8>, [u8; 16]) {
-    let child = |name| timings.map(|handle| handle.child(name));
-    // `lld-link` always names one more module than the inputs: a synthetic
-    // "* Linker *" holding the symbols the linker itself supplied. Measured on
-    // a link of two objects, where `dump --modules` shows three entries; lld
-    // gives that module a module stream of its own (段階4-B-xxv).
-    // The caller hands the module list over so the synthetic module below can be
-    // appended without deep-copying every input's symbol bytes: five hundred
-    // modules amount to several megabytes, and copying them showed up as
-    // milliseconds inside `pdb_build` (段階4-PDBBUILD2).
-    {
-        let _t_setup = child("pdb_module_setup");
-        modules.push(Module {
-            name: "* Linker *",
-            obj_name: "",
-            has_debug_info: true,
-            contributions: linker_rows.to_vec(),
-            symbols: linker_symbols(prov, section_headers, groups),
-            lines: Vec::new(),
-            source_file_count: 0,
-            source_files: Vec::new(),
-            referenced_files: Vec::new(),
-        });
+    build_with_block_size(
+        image_with_zero_guid,
+        age,
+        signature,
+        pdb_path,
+        modules,
+        section_headers,
+        prov,
+        types,
+        linker_rows,
+        groups,
+        publics,
+        timings,
+        BLOCK,
+    )
+}
+
+const GUID_CHUNK: usize = 512 * 1024;
+
+struct MsfLayout {
+    stream_lens: Vec<usize>,
+    stream_blocks: Vec<Vec<u32>>,
+    dir_blocks: Vec<u32>,
+    directory_bytes: usize,
+    blocks: usize,
+    block_size: usize,
+}
+
+impl MsfLayout {
+    fn new(stream_lens: Vec<usize>, block_size: usize) -> Self {
+        let mut next = 4;
+        let stream_blocks: Vec<Vec<u32>> = stream_lens
+            .iter()
+            .map(|len| {
+                (0..len.div_ceil(block_size)).map(|_| alloc_block(&mut next, block_size)).collect()
+            })
+            .collect();
+        let directory_bytes =
+            4 + stream_lens.len() * 4 + stream_blocks.iter().map(Vec::len).sum::<usize>() * 4;
+        let dir_blocks = (0..directory_bytes.div_ceil(block_size))
+            .map(|_| alloc_block(&mut next, block_size))
+            .collect();
+        if next % block_size == 2 {
+            next += 1;
+        }
+        Self { stream_lens, stream_blocks, dir_blocks, directory_bytes, blocks: next, block_size }
     }
-    let contributions = {
-        let _t_contributions = child("pdb_contributions");
-        contribution_stream(&modules)
-    };
-    // The names the file shares: every module's source files, first appearance
-    // winning, in module order. `/names` holds them, and each module's checksum
-    // offsets are moved to sit in that table (段階4-B-xxxv). The set of names
-    // already seen keeps this linear: comparing against the vector held the
-    // linker for milliseconds on a link with 2,727 distinct paths (段階4-PDBBUILD2).
-    let (names_bytes, name_offsets) = {
-        let _t_names = child("pdb_names");
-        let mut all_names: Vec<String> = Vec::new();
-        let mut known: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for module in &modules {
-            for name in &module.source_files {
-                if known.insert(name.as_str()) {
-                    all_names.push(name.clone());
+
+    fn len(&self) -> usize {
+        self.blocks * self.block_size
+    }
+
+    fn write_directory(&self, out: &mut [u8]) {
+        let block_size = self.block_size;
+        let blocks = self.blocks;
+        let superblock = &mut out[..block_size];
+        superblock.fill(0);
+        superblock[..MAGIC.len()].copy_from_slice(MAGIC);
+        let fields = [block_size as u32, 2, blocks as u32, self.directory_bytes as u32, 0, 3];
+        for (field, slot) in
+            fields.into_iter().zip(superblock[MAGIC.len()..].as_chunks_mut::<4>().0)
+        {
+            *slot = field.to_le_bytes();
+        }
+
+        let directory_map = &mut out[3 * block_size..4 * block_size];
+        directory_map.fill(0);
+        for (index, &block) in self.dir_blocks.iter().enumerate() {
+            let at = index * 4;
+            directory_map[at..at + 4].copy_from_slice(&block.to_le_bytes());
+        }
+
+        for (page, base) in (0..blocks - 1).step_by(block_size).enumerate() {
+            out[(base + 1) * block_size..(base + 2) * block_size].fill(0xff);
+            let fpm = &mut out[(base + 2) * block_size..(base + 3) * block_size];
+            fpm.fill(0xff);
+            let used = blocks.saturating_sub(page * block_size * 8).min(block_size * 8);
+            fpm[..used / 8].fill(0);
+            if !used.is_multiple_of(8) {
+                fpm[used / 8] = 0xff << (used % 8);
+            }
+        }
+
+        let mut directory = Vec::with_capacity(self.directory_bytes);
+        put32(&mut directory, self.stream_lens.len() as u32);
+        for &len in &self.stream_lens {
+            put32(&mut directory, len as u32);
+        }
+        for blocks in &self.stream_blocks {
+            for &block in blocks {
+                put32(&mut directory, block);
+            }
+        }
+        for (chunk, &block) in directory.chunks(block_size).zip(&self.dir_blocks) {
+            let offset = block as usize * block_size;
+            let page = &mut out[offset..offset + block_size];
+            page[..chunk.len()].copy_from_slice(chunk);
+            page[chunk.len()..].fill(0);
+        }
+    }
+
+    fn chunks(&self) -> impl Iterator<Item = MsfChunk<'_>> {
+        let chunk_blocks = GUID_CHUNK / self.block_size;
+        self.stream_blocks.iter().zip(&self.stream_lens).enumerate().flat_map(
+            move |(stream, (blocks, &len))| {
+                blocks.chunks(chunk_blocks).enumerate().map(move |(index, blocks)| {
+                    let offset = index * GUID_CHUNK;
+                    MsfChunk { stream, blocks, offset, len: (len - offset).min(GUID_CHUNK) }
+                })
+            },
+        )
+    }
+
+    fn write_chunks(
+        &self,
+        mut out_tail: &mut [u8],
+        digests: &mut [[u8; 32]],
+        write: impl Fn(&MsfChunk<'_>, usize, &mut [u8]) + Sync,
+    ) {
+        let block_size = self.block_size;
+        let chunks: Vec<_> = self.chunks().collect();
+        let mut remaining = chunks.as_slice();
+        let mut jobs = Vec::new();
+        let mut out_block = 0;
+        let mut digest_tail = digests;
+        while let Some(first) = remaining.first() {
+            let start = first.blocks[0] as usize;
+            let mut end = first.end_block();
+            let mut count = 1;
+            for chunk in &remaining[1..] {
+                let next_end = chunk.end_block();
+                if (next_end - start) * block_size > GUID_CHUNK {
+                    break;
+                }
+                end = next_end;
+                count += 1;
+            }
+            let (batch, rest) = remaining.split_at(count);
+            remaining = rest;
+            out_tail.split_off_mut(..(start - out_block) * block_size).unwrap();
+            let bytes = out_tail.split_off_mut(..(end - start) * block_size).unwrap();
+            let digests = if digest_tail.is_empty() {
+                &mut [][..]
+            } else {
+                digest_tail.split_off_mut(..count).unwrap()
+            };
+            jobs.push((start, bytes, digests, batch));
+            out_block = end;
+        }
+
+        // The stream allocator assigns increasing block numbers. Split off
+        // disjoint slices in that order, including any interior FPM gaps.
+        let write_job = |(start, bytes, digests, batch): MsfBatch<'_>| {
+            for (index, chunk) in batch.iter().enumerate() {
+                let digest = digests.get_mut(index);
+                let mut logical = chunk.offset;
+                let mut left = chunk.len;
+                let mut runs = chunk.blocks.chunk_by(|a, b| *a + 1 == *b);
+                let first = runs.next().unwrap();
+                let mut write_run = |run: &[u32], consume: &mut dyn FnMut(&[u8])| {
+                    let at = (run[0] as usize - start) * block_size;
+                    let page = &mut bytes[at..at + run.len() * block_size];
+                    let count = left.min(page.len());
+                    write(chunk, logical, &mut page[..count]);
+                    consume(&page[..count]);
+                    page[count..].fill(0);
+                    logical += count;
+                    left -= count;
+                };
+                match digest {
+                    Some(digest) if first.len() == chunk.blocks.len() => {
+                        write_run(first, &mut |src| *digest = *blake3::hash(src).as_bytes());
+                    }
+                    Some(digest) => {
+                        // Hash discontiguous runs as a single logical chunk.
+                        let mut hasher = blake3::Hasher::new();
+                        for run in std::iter::once(first).chain(runs) {
+                            write_run(run, &mut |src| {
+                                hasher.update(src);
+                            });
+                        }
+                        *digest = *hasher.finalize().as_bytes();
+                    }
+                    None => {
+                        for run in std::iter::once(first).chain(runs) {
+                            write_run(run, &mut |_| {});
+                        }
+                    }
                 }
             }
+        };
+        if jobs.len() <= 1 || pdb_workers() == 1 {
+            jobs.into_iter().for_each(write_job);
+            return;
         }
-        names_stream(&all_names)
-    };
-    let mod_info = {
-        let _t_mod_info = child("pdb_mod_info");
-        let mut mod_info = Vec::new();
-        let mut next_stream = FIRST_MODULE_STREAM;
-        for (index, module) in modules.iter().enumerate() {
-            mod_info.extend_from_slice(&mod_info_record(module, next_stream as u16, index));
-            if module.has_debug_info {
-                next_stream += 1;
+        // Claim batches from low to high blocks even when workers finish at
+        // different speeds. The lock only protects advancing the iterator.
+        let workers = pdb_workers().min(jobs.len());
+        let jobs = std::sync::Mutex::new(jobs.into_iter());
+        rayon::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|_| {
+                    loop {
+                        let job = jobs.lock().unwrap().next();
+                        let Some(job) = job else { break };
+                        write_job(job);
+                    }
+                });
             }
-            // Each record has to start on a 4-byte boundary: `llvm-pdbutil` refuses
-            // the file otherwise ("DBI MODI substream not aligned"), which is what
-            // the padding that `lld-link` leaves between records is for.
-            while mod_info.len() % 4 != 0 {
-                mod_info.push(0);
-            }
-        }
-        mod_info
-    };
-    // The optional debug header is eleven stream indices; slot 5 holds "a dump
-    // of all section headers from the original executable" ([the docs](https://raw.githubusercontent.com/llvm/llvm-project/main/llvm/docs/PDB/DbiStream.md)),
-    // which is what `llvm-pdbutil dump --section-contribs` reads section names
-    // from. Without it the dump fails ("PDB does not contain the requested
-    // image section header type"); `lld-link` writes it as its own stream.
-    let mut optional_header = vec![0xffu8; 22];
-    if !section_headers.is_empty() {
-        let index = (FIRST_MODULE_STREAM
-            + modules.iter().filter(|module| module.has_debug_info).count())
-            as u16;
-        optional_header[10] = (index & 0xff) as u8;
-        optional_header[11] = ((index >> 8) & 0xff) as u8;
+        });
     }
-    let parts = DbiParts {
-        mod_info,
-        contributions,
-        section_map: section_map_stream(section_headers),
-        file_info: file_info_stream(&modules),
-        optional_header,
-        ec: ec_stream(pdb_path),
-    };
-    // `MOLD_PDB_PARTS=1` reports how the DBI stream is filled, so a size gap
-    // against another linker can be traced to one substream (段階4-PDBSPLIT).
-    if std::env::var_os("MOLD_PDB_PARTS").is_some() {
-        eprintln!(
-            "mold-link: DBI parts: mod_info={} contributions={} section_map={} file_info={} \
-             optional_header={} ec={}",
-            parts.mod_info.len(),
-            parts.contributions.len(),
-            parts.section_map.len(),
-            parts.file_info.len(),
-            parts.optional_header.len(),
-            parts.ec.len(),
+}
+
+type MsfBatch<'a> = (usize, &'a mut [u8], &'a mut [[u8; 32]], &'a [MsfChunk<'a>]);
+
+struct MsfChunk<'a> {
+    stream: usize,
+    blocks: &'a [u32],
+    offset: usize,
+    len: usize,
+}
+
+impl MsfChunk<'_> {
+    fn end_block(&self) -> usize {
+        *self.blocks.last().unwrap() as usize + 1
+    }
+}
+
+/// A fully constructed PDB ready to be scattered into an output buffer.
+pub struct BuiltPdb {
+    streams: Vec<Vec<u8>>,
+    layout: MsfLayout,
+    pub guid: [u8; 16],
+}
+
+impl BuiltPdb {
+    /// Total MSF container size in bytes.
+    pub fn msf_len(&self) -> usize {
+        self.layout.len()
+    }
+
+    /// Writes the complete MSF 7.00 container directly into the buffer.
+    pub fn write_msf_into(&self, out: &mut [u8]) {
+        assert_eq!(out.len(), self.msf_len());
+        pdb_pool().install(|| {
+            self.layout.write_chunks(out, &mut [], |chunk, offset, dest| {
+                dest.copy_from_slice(&self.streams[chunk.stream][offset..offset + dest.len()]);
+            });
+        });
+        self.layout.write_directory(out);
+    }
+}
+
+fn module_lines<'m>(module: &'m Module<'_>) -> &'m [u8] {
+    if LINES && module.source_file_count > 0 { &module.lines } else { &[] }
+}
+
+enum StreamSource<'m> {
+    Empty,
+    Owned(Vec<u8>),
+    Borrowed(&'m [u8]),
+    Type { header: [u8; 56], body: &'m [u8] },
+    Module { module_index: usize },
+    Dbi { header: [u8; 64], parts: Box<DbiParts> },
+}
+
+impl StreamSource<'_> {
+    fn len(&self, modules: &[Module<'_>]) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Owned(bytes) => bytes.len(),
+            Self::Borrowed(bytes) => bytes.len(),
+            Self::Type { header, body } => header.len() + body.len(),
+            Self::Module { module_index } => {
+                let module = &modules[*module_index];
+                symbol_part_len(module) + module_lines(module).len() + 4
+            }
+            Self::Dbi { header, parts } => {
+                header.len() + parts.as_slices().iter().map(|p| p.len()).sum::<usize>()
+            }
+        }
+    }
+
+    fn copy_to(&self, modules: &[Module<'_>], offset: usize, dest: &mut [u8]) {
+        match self {
+            Self::Empty => assert!(dest.is_empty()),
+            Self::Owned(bytes) => dest.copy_from_slice(&bytes[offset..offset + dest.len()]),
+            Self::Borrowed(bytes) => dest.copy_from_slice(&bytes[offset..offset + dest.len()]),
+            Self::Type { header, body } => {
+                copy_stream_parts([header.as_slice(), body], offset, dest)
+            }
+            Self::Module { module_index } => {
+                let module = &modules[*module_index];
+                const C13: [u8; 4] = 4u32.to_le_bytes();
+                const ZERO: [u8; 4] = [0; 4];
+                // The final word is the length of the absent global references.
+                let lines = module_lines(module);
+                if module.symbols.is_empty() {
+                    let name = module.name.as_bytes();
+                    let record_len = symbol_part_len(module) - C13.len();
+                    let mut objname = [0; 8];
+                    objname[..2].copy_from_slice(&((record_len - 2) as u16).to_le_bytes());
+                    objname[2..4].copy_from_slice(&S_OBJNAME.to_le_bytes());
+                    let padding = &ZERO[..record_len - objname.len() - name.len()];
+                    copy_stream_parts(
+                        [&C13, &objname[..], name, padding, lines, &ZERO],
+                        offset,
+                        dest,
+                    );
+                } else {
+                    copy_stream_parts([&C13, &module.symbols[..], lines, &ZERO], offset, dest);
+                }
+            }
+            Self::Dbi { header, parts } => {
+                copy_stream_parts(
+                    std::iter::once(header.as_slice()).chain(parts.as_slices()),
+                    offset,
+                    dest,
+                );
+            }
+        }
+    }
+}
+
+fn copy_stream_parts<'a>(
+    parts: impl IntoIterator<Item = &'a [u8]>,
+    mut offset: usize,
+    mut dest: &mut [u8],
+) {
+    for part in parts {
+        if offset >= part.len() {
+            offset -= part.len();
+            continue;
+        }
+        let src = &part[offset..];
+        let len = dest.len().min(src.len());
+        dest.split_off_mut(..len).unwrap().copy_from_slice(&src[..len]);
+        offset = 0;
+        if dest.is_empty() {
+            return;
+        }
+    }
+    debug_assert!(dest.is_empty());
+}
+
+/// Prepared PDB metadata and borrowed stream bodies for direct MSF output.
+pub struct StreamingPdb<'m, 'a> {
+    streams: Vec<StreamSource<'m>>,
+    modules: &'m [Module<'a>],
+    image_with_zero_guid: &'m [u8],
+    layout: MsfLayout,
+    age: u32,
+    signature: u32,
+    timings: Option<mold_common::perf::TimerHandle>,
+}
+
+impl StreamingPdb<'_, '_> {
+    /// Total MSF container size in bytes.
+    pub fn msf_len(&self) -> usize {
+        self.layout.len()
+    }
+
+    /// Writes the MSF and returns the GUID to stamp into the image.
+    pub fn write_msf_and_finalize(&self, out: &mut [u8]) -> [u8; 16] {
+        assert_eq!(out.len(), self.msf_len());
+        let _t_msf = self.timings.as_ref().map(|handle| handle.child("pdb_msf_assembly"));
+        let mut stream_digests = vec![[0; 32]; self.layout.chunks().count()];
+        let (image_digests, ()) = pdb_pool().install(|| {
+            rayon::join(
+                || {
+                    self.image_with_zero_guid
+                        .par_chunks(GUID_CHUNK)
+                        .map(|chunk| *blake3::hash(chunk).as_bytes())
+                        .collect::<Vec<_>>()
+                },
+                || {
+                    self.layout.write_chunks(out, &mut stream_digests, |chunk, offset, dest| {
+                        self.streams[chunk.stream].copy_to(self.modules, offset, dest);
+                    })
+                },
+            )
+        });
+        let guid = pdb_guid(
+            std::iter::once(self.image_with_zero_guid.len())
+                .chain(self.layout.stream_lens.iter().copied()),
+            image_digests.iter().chain(&stream_digests),
         );
+
+        // Advance NTFS valid data length through the stream data before
+        // finalizing the low pages and the directory.
+        let pdb = pdb_stream(&guid, self.age, self.signature);
+        let block_size = self.layout.block_size;
+        let at = self.layout.stream_blocks[STREAM_PDB][0] as usize * block_size;
+        let page = &mut out[at..at + block_size];
+        page[..pdb.len()].copy_from_slice(&pdb);
+        page[pdb.len()..].fill(0);
+        self.layout.write_directory(out);
+        guid
     }
-    let mut streams: Vec<Vec<u8>> = vec![
-        Vec::new(), // 0: the old MSF directory.
-        pdb_stream(&[0; 16], age, signature),
-        type_stream(&types.tpi, types.tpi_end), // 2: TPI
-        Vec::new(),                             // 3: DBI, filled after assigning stream indices
-        type_stream(&types.ipi, types.ipi_end), // 4: IPI
-        Vec::new(),                             // 5: /LinkInfo
-        names_bytes,                            // 6: /names
-    ];
-    debug_assert_eq!(STREAM_NAMES, streams.len() - 1);
-    debug_assert_eq!(STREAM_OLD_DIRECTORY, 0);
-    debug_assert_eq!(STREAM_PDB, 1);
-    debug_assert_eq!(STREAM_TPI, 2);
-    debug_assert_eq!(STREAM_DBI, 3);
-    debug_assert_eq!(STREAM_IPI, 4);
-    debug_assert_eq!(STREAM_LINK_INFO, 5);
-    {
-        let _t_module_streams = child("pdb_module_streams");
-        for module in modules.iter().filter(|module| module.has_debug_info) {
-            streams
-                .push(module_stream(module, &local_name_map(&module.source_files, &name_offsets)));
+}
+
+fn pdb_guid<'a>(
+    lengths: impl Iterator<Item = usize>,
+    mut digests: impl Iterator<Item = &'a [u8; 32]>,
+) -> [u8; 16] {
+    let mut hash = blake3::Hasher::new();
+    for len in lengths {
+        hash.update(&(len as u64).to_le_bytes());
+        for digest in digests.by_ref().take(len.div_ceil(GUID_CHUNK)) {
+            hash.update(digest);
         }
     }
-    if !section_headers.is_empty() {
-        streams.push(section_headers.to_vec());
-    }
-    let mut records = Vec::new();
-    let mut public_names = Vec::with_capacity(publics.len());
-    let mut addresses = Vec::with_capacity(publics.len());
-    for symbol in publics {
-        // Leave space for the fixed fields, terminating NUL and CV alignment.
-        let name = &symbol.name[..symbol.name.len().min(0xff00 - 15)];
-        let offset = u32::try_from(records.len()).expect("symbol stream exceeds 4 GiB");
-        public_names.push(IndexedSymbol { name, bucket: gsi_bucket(name), offset });
-        addresses.push((symbol.section, symbol.offset, offset));
-        let mut body = Vec::with_capacity(11 + name.len());
-        put32(&mut body, if symbol.is_function { 2 } else { 0 });
-        put32(&mut body, symbol.offset);
-        put16(&mut body, symbol.section);
-        body.extend_from_slice(name);
-        body.push(0);
-        push_record(&mut records, 0x110e, &body); // S_PUB32
-    }
-    let mut names = procedure_references(&modules, &mut records);
-    let sym_stream = if records.is_empty() {
-        u16::MAX
-    } else {
-        let index = u16::try_from(streams.len()).expect("too many PDB streams");
-        streams.push(records);
-        index
+    debug_assert!(digests.next().is_none());
+    hash.finalize().as_bytes()[..16].try_into().unwrap()
+}
+
+fn build_symbol_streams(
+    publics: &[PublicSymbol<'_>],
+    modules: &[Module<'_>],
+    timings: Option<&mold_common::perf::TimerHandle>,
+) -> [Vec<u8>; 3] {
+    let workers = pdb_workers();
+    let (records, mut public_names, mut addresses, mut names) = {
+        let _t_records = timings.map(|handle| handle.child("pdb_sym_records"));
+        build_symbol_records(publics, modules, workers)
     };
-    let global_stream = if names.is_empty() {
-        u16::MAX
-    } else {
-        let globals = u16::try_from(streams.len()).expect("too many PDB streams");
-        streams.push(symbol_hash_index(&mut names));
-        globals
+    let _t_index = timings.map(|handle| handle.child("pdb_sym_index"));
+    let hash_index = |names: &mut [IndexedSymbol<'_>]| {
+        if names.is_empty() { Vec::new() } else { symbol_hash_index_parallel(names, workers) }
     };
-    let public_stream = if public_names.is_empty() {
-        u16::MAX
-    } else {
-        let index = u16::try_from(streams.len()).expect("too many PDB streams");
-        let hash = symbol_hash_index(&mut public_names);
-        let mut public_stream = Vec::new();
-        put32(&mut public_stream, hash.len() as u32);
+    let (globals, (public_hash, ())) = rayon::join(
+        || hash_index(&mut names),
+        || rayon::join(|| hash_index(&mut public_names), || addresses.par_sort_unstable()),
+    );
+    let mut public_stream = Vec::new();
+    if !public_hash.is_empty() {
+        public_stream.reserve_exact(28 + public_hash.len() + addresses.len() * 4);
+        put32(&mut public_stream, public_hash.len() as u32);
         put32(&mut public_stream, (addresses.len() * 4) as u32);
-        public_stream.resize(28, 0); // No incremental thunks or section-offset table.
-        public_stream.extend_from_slice(&hash);
-        addresses.sort_unstable();
+        public_stream.resize(28, 0);
+        public_stream.extend_from_slice(&public_hash);
         for (_, _, offset) in addresses {
             put32(&mut public_stream, offset);
         }
-        streams.push(public_stream);
-        index
-    };
-    // The TPI and IPI hash streams are appended last, and their indices are
-    // written back into the two type headers, which were built saying "no
-    // hashes" (段階4-B-TPIHASH).
-    for (stream_index, body) in
-        [(STREAM_TPI, types.tpi.as_slice()), (STREAM_IPI, types.ipi.as_slice())]
-    {
-        let (hash, values, pairs) = {
-            let _t_hashes = child("pdb_type_hashes");
-            type_hash_index(body)
-        };
-        if hash.is_empty() {
-            continue;
-        }
-        let index = u16::try_from(streams.len()).expect("too many PDB streams");
-        streams.push(hash);
-        set_type_hash(&mut streams[stream_index], index, values, pairs);
     }
-    streams[STREAM_DBI] = dbi_stream(&parts, sym_stream, global_stream, public_stream);
+    [records, globals, public_stream]
+}
 
-    // Hash both sides of the debugger's match with their GUID fields zeroed.
-    // Lengths distinguish stream boundaries even when adjacent bytes coincide.
-    let guid: [u8; 16] = {
-        let _t_guid_hash = child("pdb_guid_hash");
-        let mut hash = blake3::Hasher::new();
-        for bytes in std::iter::once(image_with_zero_guid).chain(streams.iter().map(Vec::as_slice))
-        {
-            hash.update(&(bytes.len() as u64).to_le_bytes());
-            hash.update(bytes);
+fn type_hash_source<'a>(
+    fused: Option<&'a TypeHashIndex>,
+    body: &[u8],
+) -> (StreamSource<'a>, usize, usize) {
+    if let Some((bytes, values, pairs)) = fused {
+        (StreamSource::Borrowed(bytes), *values, *pairs)
+    } else {
+        let (bytes, values, pairs) = type_hash_index(body);
+        (StreamSource::Owned(bytes), values, pairs)
+    }
+}
+
+fn append_stream<'a>(streams: &mut Vec<StreamSource<'a>>, source: StreamSource<'a>) -> u16 {
+    match &source {
+        StreamSource::Owned(bytes) if bytes.is_empty() => return u16::MAX,
+        StreamSource::Borrowed([]) => return u16::MAX,
+        _ => {}
+    }
+    let index = u16::try_from(streams.len()).expect("too many PDB streams");
+    streams.push(source);
+    index
+}
+
+fn append_linker_module(
+    modules: &mut Vec<Module<'_>>,
+    section_headers: &[u8],
+    prov: &Provenance<'_>,
+    linker_rows: &[Contribution],
+    groups: &[Group],
+    timings: Option<&mold_common::perf::TimerHandle>,
+) {
+    let _t_setup = timings.map(|handle| handle.child("pdb_module_setup"));
+    modules.push(Module {
+        name: "* Linker *",
+        obj_name: "",
+        has_debug_info: true,
+        contributions: linker_rows.to_vec(),
+        symbols: linker_symbols(prov, section_headers, groups),
+        lines: Vec::new(),
+        source_file_count: 0,
+        source_files: Vec::new(),
+        referenced_files: Vec::new(),
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_pdb_streams<'m>(
+    age: u32,
+    signature: u32,
+    pdb_path: &str,
+    modules: &[Module<'_>],
+    section_headers: &'m [u8],
+    types: &'m TypeStreams,
+    publics: &[PublicSymbol<'_>],
+    timings: Option<&mold_common::perf::TimerHandle>,
+    block_size: usize,
+) -> (Vec<StreamSource<'m>>, Vec<u32>, MsfLayout) {
+    let child = |name| timings.map(|handle| handle.child(name));
+    let (mut contributions, mut module_info, mut symbols, mut hashes) = (None, None, None, None);
+    pdb_pool().install(|| {
+        rayon::scope(|scope| {
+            scope.spawn(|_| {
+                let _t_contributions = child("pdb_contributions");
+                contributions = Some(contribution_stream(modules));
+            });
+            scope.spawn(|_| {
+                let (names_bytes, name_ids) = {
+                    let _t_names = child("pdb_names");
+                    let mut all_names = Vec::new();
+                    let mut known: FastSet<&str> = FastSet::with_capacity_and_hasher(
+                        modules.iter().map(|module| module.source_files.len()).sum(),
+                        Default::default(),
+                    );
+                    for module in modules.iter() {
+                        for name in &module.source_files {
+                            if known.insert(name.as_ref()) {
+                                all_names.push(name.as_ref());
+                            }
+                        }
+                    }
+                    encode_names(&all_names)
+                };
+                let (mod_info, section_index) = {
+                    let _t_mod_info = child("pdb_mod_info");
+                    mod_info_stream(modules)
+                };
+                let file_info = {
+                    let _t_file_info = child("pdb_file_info");
+                    file_info_stream(modules)
+                };
+                module_info = Some((names_bytes, name_ids, mod_info, section_index, file_info));
+            });
+            scope.spawn(|_| symbols = Some(build_symbol_streams(publics, modules, timings)));
+            scope.spawn(|_| {
+                let _t_hashes = child("pdb_type_hashes");
+                hashes = Some(rayon::join(
+                    || type_hash_source(types.tpi_hash.as_ref(), &types.tpi),
+                    || type_hash_source(types.ipi_hash.as_ref(), &types.ipi),
+                ));
+            });
+        })
+    });
+    let (names_bytes, name_ids, mod_info, section_index, file_info) = module_info.unwrap();
+    let (tpi_hash, ipi_hash) = hashes.unwrap();
+
+    let mut streams = Vec::with_capacity(section_index + 6);
+    streams.resize_with(FIRST_MODULE_STREAM, || StreamSource::Empty);
+    streams[STREAM_PDB] = StreamSource::Owned(pdb_stream(&[0; 16], age, signature));
+    streams[STREAM_NAMES] = StreamSource::Owned(names_bytes);
+    streams.extend(modules.iter().enumerate().filter_map(|(module_index, module)| {
+        module.has_debug_info.then_some(StreamSource::Module { module_index })
+    }));
+    debug_assert_eq!(streams.len(), section_index);
+    let mut optional_header = vec![0xff; 22];
+    if !section_headers.is_empty() {
+        let index = append_stream(&mut streams, StreamSource::Borrowed(section_headers));
+        optional_header[10..12].copy_from_slice(&index.to_le_bytes());
+    }
+    let [sym_stream, global_stream, public_stream] =
+        symbols.unwrap().map(|bytes| append_stream(&mut streams, StreamSource::Owned(bytes)));
+    for (index, body, end, (hash, values, pairs)) in [
+        (STREAM_TPI, types.tpi.as_slice(), types.tpi_end, tpi_hash),
+        (STREAM_IPI, types.ipi.as_slice(), types.ipi_end, ipi_hash),
+    ] {
+        let hash_index = append_stream(&mut streams, hash);
+        let mut header = type_header(body, end);
+        if hash_index != u16::MAX {
+            set_type_hash(&mut header, hash_index, values, pairs);
         }
-        hash.finalize().as_bytes()[..16].try_into().unwrap()
+        streams[index] = StreamSource::Type { header, body };
+    }
+
+    {
+        let _t_dbi = child("pdb_dbi");
+        let parts = DbiParts {
+            mod_info,
+            contributions: contributions.unwrap(),
+            section_map: section_map_stream(section_headers),
+            file_info,
+            optional_header,
+            ec: ec_stream(pdb_path),
+        };
+        if std::env::var_os("MOLD_PDB_PARTS").is_some() {
+            mold_common::notice!(
+                "mold-link: DBI parts: mod_info={} contributions={} section_map={} file_info={} \
+                 optional_header={} ec={}",
+                parts.mod_info.len(),
+                parts.contributions.len(),
+                parts.section_map.len(),
+                parts.file_info.len(),
+                parts.optional_header.len(),
+                parts.ec.len(),
+            );
+        }
+        let header = dbi_header(&parts, sym_stream, global_stream, public_stream);
+        streams[STREAM_DBI] = StreamSource::Dbi { header, parts: Box::new(parts) };
+    }
+    let layout =
+        MsfLayout::new(streams.iter().map(|source| source.len(modules)).collect(), block_size);
+
+    (streams, name_ids, layout)
+}
+
+fn prepare_module_body(
+    symbols: &mut [u8],
+    lines: &mut [u8],
+    source_files: &[Cow<'_, str>],
+    name_offsets: &FastMap<&str, u32>,
+    local: &mut FastMap<u32, u32>,
+) {
+    if !symbols.is_empty() {
+        fix_scope_links_body(symbols);
+    }
+    if !lines.is_empty() {
+        local.clear();
+        let mut offset = 1u32;
+        for name in source_files {
+            if let Some(&global) = name_offsets.get(name.as_ref()) {
+                local.insert(offset, global);
+            }
+            offset += name.len() as u32 + 1;
+        }
+        rewrite_name_offsets(lines, local);
+    }
+}
+
+/// Prepares stream metadata and patches module symbols and lines in place.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_streaming_pdb_with_block_size<'m, 'a>(
+    image_with_zero_guid: &'m [u8],
+    age: u32,
+    signature: u32,
+    pdb_path: &str,
+    modules: &'m mut Vec<Module<'a>>,
+    section_headers: &'m [u8],
+    prov: &Provenance<'_>,
+    types: &'m TypeStreams,
+    linker_rows: &[Contribution],
+    groups: &[Group],
+    publics: &[PublicSymbol<'_>],
+    timings: Option<&mold_common::perf::TimerHandle>,
+    block_size: usize,
+) -> StreamingPdb<'m, 'a> {
+    assert!(matches!(block_size, 4096 | 8192 | 16384 | 32768));
+
+    append_linker_module(modules, section_headers, prov, linker_rows, groups, timings);
+    let (streams, name_ids, layout) = prepare_pdb_streams(
+        age,
+        signature,
+        pdb_path,
+        modules,
+        section_headers,
+        types,
+        publics,
+        timings,
+        block_size,
+    );
+    {
+        let _t_modules = timings.map(|handle| handle.child("pdb_module_streams"));
+        let StreamSource::Owned(names_bytes) = &streams[STREAM_NAMES] else { unreachable!() };
+        let name_offsets = encoded_name_offsets(names_bytes, &name_ids);
+        pdb_pool().install(|| {
+            modules
+                .par_iter_mut()
+                .with_min_len(32)
+                .filter(|module| module.has_debug_info)
+                .for_each_init(FastMap::default, |local, module| {
+                    let lines = if LINES && module.source_file_count > 0 {
+                        module.lines.as_mut_slice()
+                    } else {
+                        &mut []
+                    };
+                    prepare_module_body(
+                        &mut module.symbols,
+                        lines,
+                        &module.source_files,
+                        &name_offsets,
+                        local,
+                    );
+                });
+        });
+    }
+    StreamingPdb {
+        streams,
+        modules,
+        image_with_zero_guid,
+        layout,
+        age,
+        signature,
+        timings: timings.cloned(),
+    }
+}
+
+/// Builds owned streams for callers that need the GUID before writing the MSF.
+#[allow(clippy::too_many_arguments)]
+pub fn build_pdb_with_block_size<'a>(
+    image_with_zero_guid: &[u8],
+    age: u32,
+    signature: u32,
+    pdb_path: &str,
+    modules: &mut Vec<Module<'a>>,
+    section_headers: &[u8],
+    prov: &Provenance<'_>,
+    types: &TypeStreams,
+    linker_rows: &[Contribution],
+    groups: &[Group],
+    publics: &[PublicSymbol<'_>],
+    timings: Option<&mold_common::perf::TimerHandle>,
+    block_size: usize,
+) -> BuiltPdb {
+    assert!(matches!(block_size, 4096 | 8192 | 16384 | 32768));
+    append_linker_module(modules, section_headers, prov, linker_rows, groups, timings);
+    let (mut sources, name_ids, layout) = prepare_pdb_streams(
+        age,
+        signature,
+        pdb_path,
+        modules,
+        section_headers,
+        types,
+        publics,
+        timings,
+        block_size,
+    );
+    let StreamSource::Owned(names_bytes) =
+        std::mem::replace(&mut sources[STREAM_NAMES], StreamSource::Empty)
+    else {
+        unreachable!()
+    };
+    let mut streams: Vec<_> = {
+        let _t_modules = timings.map(|handle| handle.child("pdb_module_streams"));
+        let name_offsets = encoded_name_offsets(&names_bytes, &name_ids);
+        pdb_pool().install(|| {
+            sources
+                .into_par_iter()
+                .map_init(FastMap::default, |local, source| {
+                    match source {
+                        StreamSource::Owned(bytes) => bytes,
+                        StreamSource::Borrowed(bytes) => bytes.to_vec(),
+                        _ => {
+                            let mut bytes = vec![0; source.len(modules)];
+                            source.copy_to(modules, 0, &mut bytes);
+                            // Keep the caller's original symbols and lines available.
+                            // Apply the same patches to the final owned module stream.
+                            if let StreamSource::Module { module_index } = source {
+                                let module = &modules[module_index];
+                                let (symbols, rest) =
+                                    bytes[4..].split_at_mut(symbol_part_len(module) - 4);
+                                let symbols =
+                                    if module.symbols.is_empty() { &mut [] } else { symbols };
+                                let lines = &mut rest[..module_lines(module).len()];
+                                prepare_module_body(
+                                    symbols,
+                                    lines,
+                                    &module.source_files,
+                                    &name_offsets,
+                                    local,
+                                );
+                            }
+                            bytes
+                        }
+                    }
+                })
+                .collect()
+        })
+    };
+    streams[STREAM_NAMES] = names_bytes;
+    let guid = {
+        let _t_guid = timings.map(|handle| handle.child("pdb_guid_hash"));
+        pdb_pool().install(|| {
+            let lengths = std::iter::once(image_with_zero_guid.len())
+                .chain(layout.stream_lens.iter().copied());
+            let slices: Vec<_> = std::iter::once(image_with_zero_guid)
+                .chain(streams.iter().map(Vec::as_slice))
+                .flat_map(|bytes| bytes.chunks(GUID_CHUNK))
+                .collect();
+            let digests: Vec<_> =
+                slices.into_par_iter().map(|chunk| *blake3::hash(chunk).as_bytes()).collect();
+            pdb_guid(lengths, digests.iter())
+        })
     };
     streams[STREAM_PDB][12..28].copy_from_slice(&guid);
+    BuiltPdb { streams, layout, guid }
+}
 
-    let assembled = {
-        let _t_msf = child("pdb_msf_assembly");
-        // The directory is a count, a size per stream, and a block list per stream.
-        let used: Vec<usize> = streams.iter().map(|s| s.len().div_ceil(BLOCK)).collect();
-        let directory_bytes = 4 + used.len() * 4 + used.iter().sum::<usize>() * 4;
-        let directory_blocks = directory_bytes.div_ceil(BLOCK);
+/// Builds a PDB using the given MSF block size.
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_block_size(
+    image_with_zero_guid: &[u8],
+    age: u32,
+    signature: u32,
+    pdb_path: &str,
+    mut modules: Vec<Module<'_>>,
+    section_headers: &[u8],
+    prov: &Provenance<'_>,
+    types: &TypeStreams,
+    linker_rows: &[Contribution],
+    groups: &[Group],
+    publics: &[PublicSymbol<'_>],
+    timings: Option<&mold_common::perf::TimerHandle>,
+    block_size: usize,
+) -> (Vec<u8>, [u8; 16]) {
+    let streaming = prepare_streaming_pdb_with_block_size(
+        image_with_zero_guid,
+        age,
+        signature,
+        pdb_path,
+        &mut modules,
+        section_headers,
+        prov,
+        types,
+        linker_rows,
+        groups,
+        publics,
+        timings,
+        block_size,
+    );
+    let mut out = vec![0; streaming.msf_len()];
+    let guid = streaming.write_msf_and_finalize(&mut out);
+    (out, guid)
+}
 
-        // Blocks 0 to 3 hold the superblock, the two free block maps, and the list
-        // of directory blocks; the streams follow, and the directory comes last.
-        let mut block_of: Vec<Vec<u32>> = Vec::with_capacity(streams.len());
-        let mut next = 4usize;
-        for count in &used {
-            block_of.push((0..*count).map(|i| (next + i) as u32).collect());
-            next += *count;
-        }
-        let directory_block = next;
-        let blocks = next + directory_blocks;
-
-        let mut slots: Vec<Vec<u8>> = vec![Vec::new(); blocks];
-        let mut superblock = Vec::new();
-        superblock.extend_from_slice(MAGIC);
-        put32(&mut superblock, BLOCK as u32);
-        put32(&mut superblock, 2); // The second free block map is the live one.
-        put32(&mut superblock, blocks as u32);
-        put32(&mut superblock, directory_bytes as u32);
-        put32(&mut superblock, 0); // The word `lld-link` leaves zero.
-        put32(&mut superblock, 3); // The block holding the directory's block list.
-        slots[0] = superblock;
-        let map = free_block_map(blocks);
-        slots[1] = map.clone();
-        slots[2] = map;
-        let mut list = Vec::new();
-        for index in 0..directory_blocks {
-            put32(&mut list, (directory_block + index) as u32);
-        }
-        slots[3] = list;
-        for (stream, blocks_of_stream) in streams.iter().zip(&block_of) {
-            for (chunk, block) in stream.chunks(BLOCK).zip(blocks_of_stream) {
-                slots[*block as usize] = chunk.to_vec();
-            }
-        }
-        let mut directory = Vec::new();
-        put32(&mut directory, streams.len() as u32);
-        for stream in &streams {
-            put32(&mut directory, stream.len() as u32);
-        }
-        for blocks_of_stream in &block_of {
-            for block in blocks_of_stream {
-                put32(&mut directory, *block);
-            }
-        }
-        for (index, chunk) in directory.chunks(BLOCK).enumerate() {
-            slots[directory_block + index] = chunk.to_vec();
-        }
-
-        let mut out = Vec::with_capacity(blocks * BLOCK);
-        for slot in slots {
-            out.extend_from_slice(&slot);
-            while out.len() % BLOCK != 0 {
-                out.push(0);
-            }
-        }
-        debug_assert_eq!(out.len(), blocks * BLOCK, "the file does not hold its blocks");
-        out
-    };
-    (assembled, guid)
+#[cfg(test)]
+fn assemble_msf(streams: &[Vec<u8>], block_size: usize) -> Vec<u8> {
+    let layout = MsfLayout::new(streams.iter().map(Vec::len).collect(), block_size);
+    let built = BuiltPdb { streams: streams.to_vec(), layout, guid: [0; 16] };
+    let mut out = vec![0; built.msf_len()];
+    built.write_msf_into(&mut out);
+    out
 }
 
 /// One subsection of a CodeView section: its kind and the bytes it holds
@@ -1549,7 +2947,7 @@ pub struct RecordMap {
 /// Returns the map of what was copied, or `None` when the bytes do not walk as
 /// records -- a caller that gets `None` should not use a half-copied stream.
 pub fn copy_records(dest: &mut Vec<u8>, bytes: &[u8]) -> Option<Vec<RecordMap>> {
-    copy_records_with_types(dest, bytes, None, &[])
+    copy_records_with_types::<FastBuildHasher>(dest, bytes, None, &[])
 }
 
 /// Copy the records, dropping the spans named by `dead`.
@@ -1566,6 +2964,10 @@ pub fn copy_records(dest: &mut Vec<u8>, bytes: &[u8]) -> Option<Vec<RecordMap>> 
 /// (段階4-OPT9). A kind with the 0x8000 bit set was dropped there.
 static KIND_COUNTS: std::sync::Mutex<Option<HashMap<u16, u64>>> = std::sync::Mutex::new(None);
 
+pub fn reset_kind_counts() {
+    *KIND_COUNTS.lock().unwrap() = None;
+}
+
 fn kinds_traced() -> bool {
     // Read once: asking for the environment per record costs tens of
     // milliseconds on a link with 100,000 of them (measured: the `/DEBUG` wall
@@ -1575,9 +2977,6 @@ fn kinds_traced() -> bool {
 }
 
 fn count_kind(kind: u16) {
-    if !kinds_traced() {
-        return;
-    }
     if let Ok(mut guard) = KIND_COUNTS.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
         *map.entry(kind).or_insert(0) += 1;
@@ -1662,29 +3061,45 @@ pub fn import_compilands(dll: &str, entries: &[(&str, u32, u16)]) -> Vec<u8> {
     out
 }
 
-pub fn copy_records_with_types(
+pub fn copy_records_with_types<S: std::hash::BuildHasher>(
     dest: &mut Vec<u8>,
     bytes: &[u8],
-    function_types: Option<&HashMap<u32, u32>>,
+    function_types: Option<&HashMap<u32, u32, S>>,
     dead: &[std::ops::Range<usize>],
 ) -> Option<Vec<RecordMap>> {
     let mut at = 0;
     let mut map = Vec::new();
+    let traced = kinds_traced();
+    let sorted = dead.windows(2).all(|w| w[0].start <= w[1].start && w[0].end <= w[1].end);
+    let mut remaining = dead;
     while at + 4 <= bytes.len() {
         let len = u16::from_le_bytes([bytes[at], bytes[at + 1]]) as usize;
         let whole = 2 + len;
         if whole < 4 || at + whole > bytes.len() {
             return None;
         }
-        if dead.iter().any(|span| at >= span.start && at < span.end) {
+        let discarded = if sorted {
+            while let Some((span, rest)) = remaining.split_first() {
+                if at < span.end {
+                    break;
+                }
+                remaining = rest;
+            }
+            remaining.first().is_some_and(|span| span.contains(&at))
+        } else {
+            dead.iter().any(|span| span.contains(&at))
+        };
+        if discarded {
             at += whole;
             continue;
         }
         let source_kind = u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]);
-        let kind = ID_FORM_TO_PLAIN
-            .iter()
-            .find(|(from, _)| *from == source_kind)
-            .map_or(source_kind, |(_, to)| *to);
+        let kind = match source_kind {
+            0x1147 => 0x1110,
+            0x1146 => 0x110f,
+            0x114f => 0x0006,
+            _ => source_kind,
+        };
         // `lld-link` leaves `S_UDT` and `S_CONSTANT` out of module streams
         // entirely: measured on a CRT link, its PDB holds none of either while
         // ours carried 22,447 and 40,462, which made the module streams 1.8 MB
@@ -1694,9 +3109,13 @@ pub fn copy_records_with_types(
         // `llvm-pdbutil` reports as `S_UDT` (段階4-OPT9). A relocation aimed
         // inside a dropped record finds no entry in the map and is skipped, as
         // for discarded procedures.
-        count_kind(source_kind);
+        if traced {
+            count_kind(source_kind);
+        }
         if matches!(source_kind, 0x1107 | 0x1108) {
-            count_kind(source_kind | 0x8000);
+            if traced {
+                count_kind(source_kind | 0x8000);
+            }
             at += whole;
             continue;
         }
@@ -1748,10 +3167,18 @@ pub fn copy_records_with_types(
 /// procedure at all (段階3-RUSTPDB: `no such variable` for `x`, while
 /// `lld-link`'s PDB showed 18).
 pub fn fix_scope_links(stream: &mut [u8]) {
-    // The four-byte signature before the records counts into every offset,
-    // which is how `lld-link`'s stream offsets and ours line up.
+    fix_scope_links_with_offset(stream, 0, 4);
+}
+
+/// Fixes scope links in a module's symbol records. The offsets include the
+/// four-byte signature that precedes these records in the module stream.
+pub fn fix_scope_links_body(symbols: &mut [u8]) {
+    fix_scope_links_with_offset(symbols, 4, 0);
+}
+
+fn fix_scope_links_with_offset(stream: &mut [u8], base_offset: usize, start_at: usize) {
     let mut opened: Vec<usize> = Vec::new();
-    let mut at = 4;
+    let mut at = start_at;
     while at + 4 <= stream.len() {
         let len = u16::from_le_bytes([stream[at], stream[at + 1]]) as usize;
         if len < 2 || at + 2 + len > stream.len() {
@@ -1766,9 +3193,10 @@ pub fn fix_scope_links(stream: &mut [u8]) {
         } else if matches!(kind, 0x0006 | 0x114f | 0x114e)
             && let Some(begin) = opened.pop()
         {
-            let parent = opened.last().copied().unwrap_or(0) as u32;
+            let parent = opened.last().map_or(0, |&offset| (offset + base_offset) as u32);
+            let end = (at + base_offset) as u32;
             stream[begin + 4..begin + 8].copy_from_slice(&parent.to_le_bytes());
-            stream[begin + 8..begin + 12].copy_from_slice(&(at as u32).to_le_bytes());
+            stream[begin + 8..begin + 12].copy_from_slice(&end.to_le_bytes());
         }
         at += (2 + len).next_multiple_of(4);
     }
@@ -1917,13 +3345,212 @@ fn push_record(out: &mut Vec<u8>, kind: u16, body: &[u8]) {
     }
 }
 
-/// S_PROCREF identifies a global procedure by its one-based DBI module number
-/// and byte offset in the module's symbol stream, including its C13 signature.
-fn procedure_references<'a>(
+fn symbol_record_len(name: &[u8]) -> usize {
+    (15 + name.len()).next_multiple_of(4)
+}
+
+fn write_symbol_record(
+    out: &mut [u8],
+    kind: u16,
+    flags: u32,
+    offset: u32,
+    section: u16,
+    name: &[u8],
+) {
+    let length = (out.len() - 2) as u16;
+    out[..2].copy_from_slice(&length.to_le_bytes());
+    out[2..4].copy_from_slice(&kind.to_le_bytes());
+    out[4..8].copy_from_slice(&flags.to_le_bytes());
+    out[8..12].copy_from_slice(&offset.to_le_bytes());
+    out[12..14].copy_from_slice(&section.to_le_bytes());
+    out[14..14 + name.len()].copy_from_slice(name);
+    out[14 + name.len()..].fill(0);
+}
+
+type SymbolAddress = (u16, u32, u32);
+type SymbolRecordsBuilt<'a> =
+    (Vec<u8>, Vec<IndexedSymbol<'a>>, Vec<SymbolAddress>, Vec<IndexedSymbol<'a>>);
+
+fn public_name<'a>(symbol: &PublicSymbol<'a>) -> &'a [u8] {
+    &symbol.name[..symbol.name.len().min(0xff00 - 15)]
+}
+
+impl<'a> IndexedSymbol<'a> {
+    fn new(name: &'a [u8], offset: usize) -> Self {
+        Self {
+            name,
+            bucket: gsi_bucket(name),
+            offset: u32::try_from(offset).expect("symbol stream exceeds 4 GiB"),
+        }
+    }
+}
+
+/// Builds S_PUB32 records followed by S_PROCREF records, in input order.
+fn build_symbol_records<'a>(
+    publics: &[PublicSymbol<'a>],
     modules: &'a [Module<'_>],
-    refs: &mut Vec<u8>,
-) -> Vec<IndexedSymbol<'a>> {
-    let mut names = Vec::new();
+    workers: usize,
+) -> SymbolRecordsBuilt<'a> {
+    if workers <= 1 || (publics.len() < 4096 && modules.len() < 64) {
+        let mut records = Vec::new();
+        let mut public_names = Vec::with_capacity(publics.len());
+        let mut addresses = Vec::with_capacity(publics.len());
+        for symbol in publics {
+            let name = public_name(symbol);
+            let indexed = IndexedSymbol::new(name, records.len());
+            public_names.push(indexed);
+            addresses.push((symbol.section, symbol.offset, indexed.offset));
+            let at = records.len();
+            records.resize(at + symbol_record_len(name), 0);
+            write_symbol_record(
+                &mut records[at..],
+                0x110e,
+                u32::from(symbol.is_function) * 2,
+                symbol.offset,
+                symbol.section,
+                name,
+            );
+        }
+        let mut names = Vec::new();
+        for_each_procedure(modules, 0, |sym_off, mod_num, name| {
+            let at = records.len();
+            names.push(IndexedSymbol::new(name, at));
+            records.resize(at + symbol_record_len(name), 0);
+            write_symbol_record(&mut records[at..], 0x1125, 0, sym_off, mod_num, name);
+        });
+        return (records, public_names, addresses, names);
+    }
+
+    let pub_chunk_size = (publics.len() / (workers * 2)).max(1024);
+    let mod_chunk_size = 64;
+    let (mut public_chunks, mut proc_chunks) = pdb_pool().install(|| {
+        rayon::join(
+            || {
+                publics
+                    .par_chunks(pub_chunk_size)
+                    .map(|symbols| {
+                        let mut len = 0;
+                        let mut names = Vec::with_capacity(symbols.len());
+                        let mut addresses = Vec::with_capacity(symbols.len());
+                        for symbol in symbols {
+                            let name = public_name(symbol);
+                            let indexed = IndexedSymbol::new(name, len);
+                            names.push(indexed);
+                            addresses.push((symbol.section, symbol.offset, indexed.offset));
+                            len += symbol_record_len(name);
+                        }
+                        (len, names, addresses)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            || {
+                modules
+                    .par_chunks(mod_chunk_size)
+                    .enumerate()
+                    .map(|(index, modules)| {
+                        let mut len = 0;
+                        let mut refs = Vec::new();
+                        let mut names = Vec::new();
+                        for_each_procedure(
+                            modules,
+                            index * mod_chunk_size,
+                            |sym_off, mod_num, name| {
+                                let indexed = IndexedSymbol::new(name, len);
+                                names.push(indexed);
+                                refs.push((sym_off, mod_num, name, indexed.offset));
+                                len += symbol_record_len(name);
+                            },
+                        );
+                        (len, refs, names)
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
+    });
+
+    let byte_cursor = public_chunks
+        .iter()
+        .map(|chunk| chunk.0)
+        .chain(proc_chunks.iter().map(|chunk| chunk.0))
+        .sum::<usize>();
+    let _ = u32::try_from(byte_cursor).expect("symbol stream exceeds 4 GiB");
+    let mut records = vec![0; byte_cursor];
+    let mut remaining = records.as_mut_slice();
+    let mut base = 0u32;
+    let mut take_chunk = |len| {
+        let out = remaining.split_off_mut(..len).unwrap();
+        let offset = base;
+        base += len as u32;
+        (out, offset)
+    };
+    let public_jobs: Vec<_> = public_chunks.iter_mut().map(|chunk| take_chunk(chunk.0)).collect();
+    let proc_jobs: Vec<_> = proc_chunks.iter_mut().map(|chunk| take_chunk(chunk.0)).collect();
+    pdb_pool().install(|| {
+        rayon::join(
+            || {
+                public_jobs
+                    .into_par_iter()
+                    .zip(&mut public_chunks)
+                    .zip(publics.par_chunks(pub_chunk_size))
+                    .for_each(|(((out, base), (_, names, addresses)), symbols)| {
+                        for ((symbol, indexed), address) in symbols.iter().zip(names).zip(addresses)
+                        {
+                            let name = indexed.name;
+                            let at = indexed.offset as usize;
+                            write_symbol_record(
+                                &mut out[at..at + symbol_record_len(name)],
+                                0x110e,
+                                u32::from(symbol.is_function) * 2,
+                                symbol.offset,
+                                symbol.section,
+                                name,
+                            );
+                            indexed.offset += base;
+                            address.2 += base;
+                        }
+                    })
+            },
+            || {
+                proc_jobs.into_par_iter().zip(&mut proc_chunks).for_each(
+                    |((out, base), (_, refs, names))| {
+                        for (&(sym_off, mod_num, name, local_off), indexed) in
+                            refs.iter().zip(names)
+                        {
+                            let at = local_off as usize;
+                            write_symbol_record(
+                                &mut out[at..at + symbol_record_len(name)],
+                                0x1125,
+                                0,
+                                sym_off,
+                                mod_num,
+                                name,
+                            );
+                            indexed.offset += base;
+                        }
+                    },
+                )
+            },
+        )
+    });
+    let mut public_names = Vec::with_capacity(publics.len());
+    let mut addresses = Vec::with_capacity(publics.len());
+    for (_, chunk_names, chunk_addresses) in public_chunks {
+        public_names.extend(chunk_names);
+        addresses.extend(chunk_addresses);
+    }
+    let mut names = Vec::with_capacity(proc_chunks.iter().map(|chunk| chunk.2.len()).sum());
+    for (_, _, chunk_names) in proc_chunks {
+        names.extend(chunk_names);
+    }
+    (records, public_names, addresses, names)
+}
+
+/// S_PROCREF uses the one-based module number and the offset including the C13 signature.
+fn for_each_procedure<'a>(
+    modules: &'a [Module<'_>],
+    first_module: usize,
+    mut visit: impl FnMut(u32, u16, &'a [u8]),
+) {
     for (index, module) in modules.iter().enumerate().filter(|(_, m)| m.has_debug_info) {
         let mut at = 0;
         while let Some(header) = module.symbols.get(at..at + 4) {
@@ -1937,30 +3564,41 @@ fn procedure_references<'a>(
                 && let Some(end) = name.iter().position(|&b| b == 0)
                 && end > 0
                 && record[36..38] != [0, 0]
-            // No output section for a discarded procedure.
+            // Skip discarded procedures.
             {
-                let mut body = Vec::with_capacity(11 + end);
-                put32(&mut body, 0); // SumName
-                put32(&mut body, u32::try_from(4 + at).expect("module stream exceeds 4 GiB"));
-                put16(&mut body, u16::try_from(index + 1).expect("too many PDB modules"));
-                body.extend_from_slice(&name[..=end]);
-                names.push(IndexedSymbol {
-                    name: &name[..end],
-                    bucket: gsi_bucket(&name[..end]),
-                    offset: u32::try_from(refs.len()).expect("symbol stream exceeds 4 GiB"),
-                });
-                push_record(refs, 0x1125, &body); // S_PROCREF
+                let sym_off = u32::try_from(4 + at).expect("module stream exceeds 4 GiB");
+                let mod_num =
+                    u16::try_from(first_module + index + 1).expect("too many PDB modules");
+                visit(sym_off, mod_num, &name[..end]);
             }
             at += size;
         }
     }
-    names
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct IndexedSymbol<'a> {
     name: &'a [u8],
     bucket: usize,
     offset: u32,
+}
+
+#[inline]
+fn cmp_gsi_in_bucket(a: &IndexedSymbol<'_>, b: &IndexedSymbol<'_>) -> std::cmp::Ordering {
+    a.name
+        .len()
+        .cmp(&b.name.len())
+        .then_with(|| {
+            if a.name.is_ascii() && b.name.is_ascii() {
+                a.name
+                    .iter()
+                    .map(u8::to_ascii_lowercase)
+                    .cmp(b.name.iter().map(u8::to_ascii_lowercase))
+            } else {
+                a.name.cmp(b.name)
+            }
+        })
+        .then_with(|| a.offset.cmp(&b.offset))
 }
 
 /// PDB hashStringV1, reduced to the GSI's 4096 buckets.
@@ -1979,27 +3617,193 @@ fn gsi_bucket(name: &[u8]) -> usize {
     ((hash ^ (hash >> 16)) & 4095) as usize
 }
 
-fn symbol_hash_index(symbols: &mut [IndexedSymbol<'_>]) -> Vec<u8> {
-    symbols.sort_by(|a, b| {
-        a.bucket
-            .cmp(&b.bucket)
-            .then_with(|| a.name.len().cmp(&b.name.len()))
-            .then_with(|| {
-                if a.name.is_ascii() && b.name.is_ascii() {
-                    a.name
-                        .iter()
-                        .map(u8::to_ascii_lowercase)
-                        .cmp(b.name.iter().map(u8::to_ascii_lowercase))
-                } else {
-                    a.name.cmp(b.name)
-                }
-            })
-            .then_with(|| a.offset.cmp(&b.offset))
+/// Parallel 4,096-bucket GSI/PSI hash index builder. Produces output
+/// byte-for-byte identical to `symbol_hash_index`.
+fn symbol_hash_index_parallel(symbols: &mut [IndexedSymbol<'_>], workers: usize) -> Vec<u8> {
+    const BUCKETS: usize = 4096;
+    let n = symbols.len();
+    if workers <= 1 || n < 4096 {
+        return symbol_hash_index(symbols);
+    }
+
+    let w = workers.min(n.div_ceil(1024)).max(1);
+    let slice_len = n.div_ceil(w);
+    let slices: Vec<&[IndexedSymbol<'_>]> = symbols.chunks(slice_len).collect();
+    let w = slices.len();
+
+    // Pass 1: count symbols per bucket in parallel.
+    let mut local_counts: Vec<[u32; BUCKETS]> = vec![[0u32; BUCKETS]; w];
+    let counts_ptr = local_counts.as_mut_ptr() as usize;
+    pdb_pool().install(|| {
+        rayon::scope(|scope| {
+            let slices = &slices;
+            for (ti, slice) in slices.iter().enumerate().take(w) {
+                scope.spawn(move |_| {
+                    let mut counts = [0u32; BUCKETS];
+                    for sym in *slice {
+                        counts[sym.bucket] += 1;
+                    }
+                    // SAFETY: each `ti` owns its exclusive slot `local_counts[ti]`.
+                    unsafe {
+                        *(counts_ptr as *mut [u32; BUCKETS]).add(ti) = counts;
+                    }
+                });
+            }
+        });
     });
+
+    // Prefix sum across 4,096 buckets and `w` workers.
+    let mut bucket_starts = [0usize; BUCKETS];
+    let mut bucket_totals = [0usize; BUCKETS];
+    let mut worker_offsets: Vec<[usize; BUCKETS]> = vec![[0usize; BUCKETS]; w];
+    let mut cursor = 0usize;
+    let mut non_empty = 0usize;
+    for b in 0..BUCKETS {
+        bucket_starts[b] = cursor;
+        let mut b_total = 0usize;
+        for ti in 0..w {
+            worker_offsets[ti][b] = cursor + b_total;
+            b_total += local_counts[ti][b] as usize;
+        }
+        bucket_totals[b] = b_total;
+        if b_total > 0 {
+            non_empty += 1;
+        }
+        cursor += b_total;
+    }
+
+    // Pass 2: scatter symbols into bucket-contiguous `sorted` buffer in parallel.
+    let mut sorted: Vec<std::mem::MaybeUninit<IndexedSymbol<'_>>> = Vec::with_capacity(n);
+    // SAFETY: Pass 2 initializes every index in `0..n` once.
+    unsafe {
+        sorted.set_len(n);
+    }
+    let sorted_ptr = sorted.as_mut_ptr() as usize;
+    pdb_pool().install(|| {
+        rayon::scope(|scope| {
+            let slices = &slices;
+            let worker_offsets = &worker_offsets;
+            for ti in 0..w {
+                scope.spawn(move |_| {
+                    let mut pos = worker_offsets[ti];
+                    let dst = sorted_ptr as *mut std::mem::MaybeUninit<IndexedSymbol<'_>>;
+                    for &sym in slices[ti] {
+                        let p = pos[sym.bucket];
+                        pos[sym.bucket] = p + 1;
+                        // SAFETY: each `(ti, b)` owns disjoint range `[worker_offsets[ti][b]..+count]`.
+                        unsafe {
+                            dst.add(p).write(std::mem::MaybeUninit::new(sym));
+                        }
+                    }
+                });
+            }
+        });
+    });
+    // SAFETY: Every element of `sorted` was initialized in Pass 2.
+    let mut sorted: Vec<IndexedSymbol<'_>> = unsafe { std::mem::transmute(sorted) };
+
+    // Pass 3: sort each bucket slice in parallel.
+    let next_bucket = std::sync::atomic::AtomicUsize::new(0);
+    let sorted_mut_ptr = sorted.as_mut_ptr() as usize;
+    pdb_pool().install(|| {
+        rayon::scope(|scope| {
+            let next_bucket = &next_bucket;
+            let bucket_starts = &bucket_starts;
+            let bucket_totals = &bucket_totals;
+            for _ in 0..w {
+                scope.spawn(move |_| {
+                    loop {
+                        let b_start =
+                            next_bucket.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
+                        if b_start >= BUCKETS {
+                            break;
+                        }
+                        let b_end = (b_start + 16).min(BUCKETS);
+                        for b in b_start..b_end {
+                            let len = bucket_totals[b];
+                            if len <= 1 {
+                                continue;
+                            }
+                            let off = bucket_starts[b];
+                            // SAFETY: `[off..off+len]` is disjoint per bucket `b`.
+                            let slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (sorted_mut_ptr as *mut IndexedSymbol<'_>).add(off),
+                                    len,
+                                )
+                            };
+                            slice.sort_unstable_by(cmp_gsi_in_bucket);
+                        }
+                    }
+                });
+            }
+        });
+    });
+
+    // Pass 4: serialize header, 8-byte HRFile records (in parallel), bitmap, and starts.
+    let records_bytes = n * 8;
+    let tail_words = 129 + non_empty;
+    let total_bytes = 16 + records_bytes + tail_words * 4;
+    let mut out = Vec::with_capacity(total_bytes);
+    put32(&mut out, u32::MAX);
+    put32(&mut out, 0xf12f_091a);
+    put32(&mut out, records_bytes as u32);
+    put32(&mut out, (tail_words * 4) as u32);
+    // SAFETY: Next parallel pass initializes `[16..16 + records_bytes]`.
+    unsafe {
+        out.set_len(16 + records_bytes);
+    }
+    let out_rec_ptr = unsafe { out.as_mut_ptr().add(16) } as usize;
+    let write_chunk = n.div_ceil(w);
+    pdb_pool().install(|| {
+        rayon::scope(|scope| {
+            let sorted = &sorted;
+            for ti in 0..w {
+                let start = ti * write_chunk;
+                if start >= n {
+                    break;
+                }
+                let end = (start + write_chunk).min(n);
+                scope.spawn(move |_| {
+                    // SAFETY: Each thread writes disjoint `[start*8..end*8]`.
+                    let dst = unsafe { (out_rec_ptr as *mut u8).add(start * 8) };
+                    for (i, sym) in sorted[start..end].iter().enumerate() {
+                        let rec = (sym.offset + 1).to_le_bytes();
+                        let one = 1u32.to_le_bytes();
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(rec.as_ptr(), dst.add(i * 8), 4);
+                            std::ptr::copy_nonoverlapping(one.as_ptr(), dst.add(i * 8 + 4), 4);
+                        }
+                    }
+                });
+            }
+        });
+    });
+    let mut bitmap = [0u32; 129];
+    let mut starts = Vec::with_capacity(non_empty);
+    for b in 0..BUCKETS {
+        if bucket_totals[b] > 0 {
+            bitmap[b / 32] |= 1 << (b % 32);
+            starts
+                .push(u32::try_from(bucket_starts[b] * 12).expect("global symbol index too large"));
+        }
+    }
+    for word in bitmap.into_iter().chain(starts) {
+        put32(&mut out, word);
+    }
+    out
+}
+
+fn symbol_hash_index(symbols: &mut [IndexedSymbol<'_>]) -> Vec<u8> {
+    symbols.sort_unstable_by(|a, b| a.bucket.cmp(&b.bucket).then_with(|| cmp_gsi_in_bucket(a, b)));
     // The bitmap includes one sentinel word after the 4096 bucket bits.
     let mut bitmap = [0u32; 129];
     let mut starts = Vec::new();
-    let mut records = Vec::new();
+    let mut out = Vec::with_capacity(16 + symbols.len() * 8 + 129 * 4);
+    put32(&mut out, u32::MAX);
+    put32(&mut out, 0xf12f_091a);
+    put32(&mut out, (symbols.len() * 8) as u32);
+    put32(&mut out, 0); // patched once `starts.len()` is known
     for (index, symbol) in symbols.iter().enumerate() {
         let word = &mut bitmap[symbol.bucket / 32];
         let mask = 1 << (symbol.bucket % 32);
@@ -2008,15 +3812,11 @@ fn symbol_hash_index(symbols: &mut [IndexedSymbol<'_>]) -> Vec<u8> {
             // GSI chain offsets count 12-byte in-memory records.
             starts.push(u32::try_from(index * 12).expect("global symbol index too large"));
         }
-        put32(&mut records, symbol.offset + 1);
-        put32(&mut records, 1); // reference count
+        put32(&mut out, symbol.offset + 1);
+        put32(&mut out, 1); // reference count
     }
-    let mut out = Vec::new();
-    put32(&mut out, u32::MAX);
-    put32(&mut out, 0xf12f_091a);
-    put32(&mut out, records.len() as u32);
-    put32(&mut out, ((bitmap.len() + starts.len()) * 4) as u32);
-    out.extend_from_slice(&records);
+    let tail_bytes = ((bitmap.len() + starts.len()) * 4) as u32;
+    out[12..16].copy_from_slice(&tail_bytes.to_le_bytes());
     for word in bitmap.into_iter().chain(starts) {
         put32(&mut out, word);
     }
@@ -2185,51 +3985,52 @@ fn linker_symbols(prov: &Provenance<'_>, section_headers: &[u8], groups: &[Group
 
 /// The file names an object's `0xf3` run lists, in the order it lists them.
 /// The run starts with a NUL byte (measured), which is not a name.
-fn listed_file_names(bytes: &[u8]) -> Vec<String> {
-    let Ok(subs) = subsections(bytes) else { return Vec::new() };
-    let Some(sub) = subs.into_iter().find(|sub| sub.kind == crate::coff::CV_SECTION_FILE_NAMES)
-    else {
+pub fn source_files_from_subs<'a>(subs: &[Subsection<'a>]) -> Vec<Cow<'a, str>> {
+    let Some(sub) = subs.iter().find(|sub| sub.kind == crate::coff::CV_SECTION_FILE_NAMES) else {
         return Vec::new();
     };
     sub.bytes
         .split(|byte| *byte == 0)
         .filter(|name| !name.is_empty())
-        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .map(String::from_utf8_lossy)
         .collect()
 }
 
-/// The file names a module's line tables point at, in first-use order. Each
-/// `0xf2` line subsection opens with a twelve-byte header and then repeats:
-///
-/// ```text
-/// SFILE:      offset u32 | length u16 | flags u16 | name NUL...
-/// file info:  end offset u32 | line blocks u16 | pad u16
-/// block:      (start u24 | line count u8) | flags u16 | count x (4 B if flags & 0x80 else 1 B)
-/// ```
-///
-/// `lld-link` puts exactly these names in the DBI's file table, while the `0xf3`
-/// run an object carries names **every file it included** -- measured on the
-/// stage-0 corpus, that made our file table 1,529,728 bytes where `lld-link`'s
-/// whole DBI is 581,916 (段階4-FILEMAP). None when the object holds no line
-/// subsection at all, which is what an object assembled without `-g` looks like.
-fn line_files(bytes: &[u8]) -> Option<Vec<String>> {
-    let subs = subsections(bytes).ok()?;
-    let line_subs: Vec<_> =
-        subs.into_iter().filter(|sub| sub.kind == crate::coff::CV_SECTION_LINES).collect();
-    if line_subs.is_empty() {
-        return None;
-    }
-    let mut names: Vec<String> = Vec::new();
-    for sub in line_subs {
+/// The file names a module's line tables point at, in first-use order, reusing
+/// pre-parsed subsections and the already-extracted `0xf3` known file list.
+pub fn referenced_source_files_from_subs<'a>(
+    subs: &[Subsection<'a>],
+    known: &[Cow<'a, str>],
+) -> Option<Vec<Cow<'a, str>>> {
+    let mut has_lines = false;
+    let mut names: Vec<Cow<'a, str>> = Vec::new();
+    let mut seen: FastSet<&str> = FastSet::default();
+    let known_set: FastSet<&str> = known.iter().map(Cow::as_ref).collect();
+    for sub in subs {
+        if sub.kind != crate::coff::CV_SECTION_LINES {
+            continue;
+        }
+        has_lines = true;
         let mut at = 12.min(sub.bytes.len());
         while at + 8 <= sub.bytes.len() {
             let Some(found) = sub.bytes[at + 8..].iter().position(|byte| *byte == 0) else {
                 break;
             };
             let end = at + 8 + found;
-            let name = String::from_utf8_lossy(&sub.bytes[at + 8..end]).into_owned();
-            if !name.is_empty() && !names.contains(&name) {
-                names.push(name);
+            let raw = &sub.bytes[at + 8..end];
+            if !raw.is_empty() {
+                if let Ok(s) = std::str::from_utf8(raw) {
+                    if known_set.contains(s) && seen.insert(s) {
+                        names.push(Cow::Borrowed(s));
+                    }
+                } else {
+                    let owned = String::from_utf8_lossy(raw).into_owned();
+                    if known_set.contains(owned.as_str())
+                        && !names.iter().any(|existing| existing.as_ref() == owned.as_str())
+                    {
+                        names.push(Cow::Owned(owned));
+                    }
+                }
             }
             at = end + 1;
             if at + 8 > sub.bytes.len() {
@@ -2250,11 +4051,9 @@ fn line_files(bytes: &[u8]) -> Option<Vec<String>> {
             }
         }
     }
-    // A name the object's own run does not know is a misread, not a source
-    // file: the two lists come from the same section, so the referenced names
-    // are a subset of the run.
-    let known = listed_file_names(bytes);
-    names.retain(|name| known.iter().any(|known| known == name));
+    if !has_lines {
+        return None;
+    }
     // A walk that names nothing is treated as no information at all, so the
     // caller keeps the file the object was compiled from (段階4-FILEMAP).
     (!names.is_empty()).then_some(names)
@@ -2265,7 +4064,8 @@ fn line_files(bytes: &[u8]) -> Option<Vec<String>> {
 /// module's own list stays exactly as the object wrote it. The run starts with
 /// a NUL byte (measured), which is not a name.
 pub fn source_files(bytes: &[u8]) -> Vec<String> {
-    listed_file_names(bytes)
+    let Ok(subs) = subsections(bytes) else { return Vec::new() };
+    source_files_from_subs(&subs).into_iter().map(Cow::into_owned).collect()
 }
 
 /// The file names a module's line tables actually reference. The DBI's global
@@ -2274,7 +4074,10 @@ pub fn source_files(bytes: &[u8]) -> Vec<String> {
 /// (段階4-FILEMAP). None when the object carries no line subsection, which is
 /// what an object assembled without `-g` looks like.
 pub fn referenced_source_files(bytes: &[u8]) -> Option<Vec<String>> {
-    line_files(bytes)
+    let subs = subsections(bytes).ok()?;
+    let known = source_files_from_subs(&subs);
+    referenced_source_files_from_subs(&subs, &known)
+        .map(|v| v.into_iter().map(Cow::into_owned).collect())
 }
 
 /// The file info substream: which source files belong to which module.
@@ -2289,37 +4092,61 @@ fn file_info_stream(modules: &[Module<'_>]) -> Vec<u8> {
     // module has no line tables at all does it fall back to the object's own
     // file -- never the whole `0xf3` run, which is what made this substream
     // 1,529,728 bytes on the stage-0 corpus (段階4-FILEMAP).
-    let lists: Vec<Vec<&str>> = modules
+    let total_files: usize = modules
         .iter()
-        .map(|module| {
-            if module.referenced_files.is_empty() {
-                module.source_files.iter().take(1).map(String::as_str).collect()
+        .map(|m| {
+            if m.referenced_files.is_empty() {
+                usize::from(!m.source_files.is_empty())
             } else {
-                module.referenced_files.iter().map(String::as_str).collect()
+                m.referenced_files.len()
             }
         })
-        .collect();
-    let files: Vec<&str> = lists.iter().flatten().copied().collect();
-    let mut out = Vec::new();
+        .sum();
+    let mut out = Vec::with_capacity(4 + modules.len() * 4 + total_files * 4 + 1024);
     put16(&mut out, modules.len() as u16); // NumModules
-    put16(&mut out, files.len() as u16); // NumSourceFiles
+    put16(&mut out, total_files as u16); // NumSourceFiles (low 16 bits per PDB spec)
     let mut index = 0u16;
-    for list in &lists {
+    for module in modules {
         put16(&mut out, index); // ModIndices
-        index += list.len() as u16;
+        let count = if module.referenced_files.is_empty() {
+            usize::from(!module.source_files.is_empty())
+        } else {
+            module.referenced_files.len()
+        };
+        index = index.wrapping_add(count as u16);
     }
-    for list in &lists {
-        put16(&mut out, list.len() as u16); // ModFileCounts
+    for module in modules {
+        let count = if module.referenced_files.is_empty() {
+            usize::from(!module.source_files.is_empty())
+        } else {
+            module.referenced_files.len()
+        };
+        put16(&mut out, count as u16); // ModFileCounts
     }
-    let mut offset = 0u32;
-    for file in &files {
-        put32(&mut out, offset); // FileNameOffsets
-        offset += file.len() as u32 + 1;
+    // Deduplicate file paths inside `NamesBuffer`, matching `lld-link` and
+    // keeping DBI FileInfo compact for huge multi-thousand-TU targets like
+    // Chromium's `chrome.dll`.
+    let mut seen: FastMap<&str, u32> =
+        FastMap::with_capacity_and_hasher(total_files.min(65_536), Default::default());
+    let mut names_buf: Vec<u8> = Vec::new();
+    for module in modules {
+        let slice: &[Cow<'_, str>] = if module.referenced_files.is_empty() {
+            &module.source_files[..usize::from(!module.source_files.is_empty())]
+        } else {
+            &module.referenced_files
+        };
+        for file in slice {
+            let s: &str = file.as_ref();
+            let offset = *seen.entry(s).or_insert_with(|| {
+                let at = names_buf.len() as u32;
+                names_buf.extend_from_slice(s.as_bytes());
+                names_buf.push(0);
+                at
+            });
+            put32(&mut out, offset); // FileNameOffsets
+        }
     }
-    for file in &files {
-        out.extend_from_slice(file.as_bytes());
-        out.push(0);
-    }
+    out.extend_from_slice(&names_buf);
     out.resize(out.len().next_multiple_of(4), 0);
     out
 }
@@ -2327,6 +4154,328 @@ fn file_info_stream(modules: &[Module<'_>]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_procedure(name: &[u8], section: u16, symbols: &mut Vec<u8>) {
+        let mut body = vec![0; 35];
+        body[..8].fill(0xff); // Scope links are overwritten during preparation.
+        body[32..34].copy_from_slice(&section.to_le_bytes());
+        body.extend_from_slice(name);
+        body.push(0);
+        push_record(symbols, 0x1110, &body);
+    }
+
+    fn test_module(name: &str) -> Module<'_> {
+        Module {
+            name,
+            obj_name: name,
+            has_debug_info: true,
+            contributions: vec![],
+            symbols: vec![],
+            lines: vec![],
+            source_file_count: 0,
+            source_files: vec![],
+            referenced_files: vec![],
+        }
+    }
+
+    #[test]
+    fn streaming_pdb_matches_built_pdb_byte_for_byte_even_on_dirty_buffer() {
+        let mut module = test_module("nested.obj");
+        test_procedure(b"function", 1, &mut module.symbols);
+        push_record(&mut module.symbols, 0x1103, &[0xff; 8]);
+        push_record(&mut module.symbols, 0x0006, &[]);
+        push_record(&mut module.symbols, 0x0006, &[]);
+        // Keep a module stream larger than a single GUID chunk.
+        for _ in 0..140 {
+            push_record(&mut module.symbols, S_OBJNAME, &[b'x'; 4092]);
+        }
+
+        module.source_files = vec!["one.cc".into(), "two.cc".into()];
+        module.referenced_files = vec!["two.cc".into()];
+        module.source_file_count = 1;
+        put32(&mut module.lines, CV_SECTION_LINES);
+        put32(&mut module.lines, 12);
+        module.lines.extend_from_slice(&[0; 12]);
+        put32(&mut module.lines, CV_SECTION_COUNTED_TABLE);
+        put32(&mut module.lines, 24);
+        put32(&mut module.lines, 8); // Local offset of "two.cc".
+        module.lines.extend_from_slice(&[16, 1]);
+        module.lines.extend_from_slice(&[7; 16]);
+        module.lines.extend_from_slice(&[0; 2]);
+
+        let mut empty = test_module("empty.obj");
+        empty.source_files = vec!["two.cc".into(), "three.cc".into()];
+        let mut inactive = test_module("inactive.obj");
+        inactive.has_debug_info = false;
+
+        // At 4 KiB this crosses the second pair of reserved FPM blocks in
+        // the middle of a TPI chunk. At larger page sizes it still crosses
+        // several BLAKE3 chunk boundaries.
+        let mut tpi = Vec::new();
+        let mut record = vec![b'x'; 4096];
+        record[..2].copy_from_slice(&4094u16.to_le_bytes());
+        record[2..4].copy_from_slice(&0x150au16.to_le_bytes());
+        record[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+        record[4095] = 0;
+        for i in 0..4100u32 {
+            record[8..16].copy_from_slice(format!("{i:08x}").as_bytes());
+            tpi.extend_from_slice(&record);
+        }
+        let ipi = vec![10, 0, 5, 0x16, 0, 0, 0, 0, b'i', 0, 0xf2, 0xf1];
+        let types = TypeStreams {
+            tpi_hash: Some(type_hash_index(&tpi)),
+            ipi_hash: Some(type_hash_index(&ipi)),
+            tpi,
+            ipi,
+            tpi_end: 0x1000 + 4100,
+            ipi_end: 0x1001,
+            ..Default::default()
+        };
+        let headers = headers();
+        let prov = Provenance {
+            producer: "mold-link",
+            cwd: "C:/build",
+            exe: "mold-link.exe",
+            pdb: "large.pdb",
+            cmd: "/DEBUG large.obj",
+        };
+        let publics =
+            [PublicSymbol { name: b"function", section: 1, offset: 8, is_function: true }];
+        let image: Vec<_> = (0..GUID_CHUNK + 17).map(|i| (i % 251) as u8).collect();
+        let fixture = vec![module, inactive, empty];
+        for block_size in [4096, 8192, 16384, 32768] {
+            let mut reference_modules = fixture.clone();
+            let built = build_pdb_with_block_size(
+                &image,
+                3,
+                7,
+                "large.pdb",
+                &mut reference_modules,
+                &headers,
+                &prov,
+                &types,
+                &[],
+                &[],
+                &publics,
+                None,
+                block_size,
+            );
+            let mut reference = vec![0; built.msf_len()];
+            built.write_msf_into(&mut reference);
+
+            // Also check the independently packed module bytes, including the
+            // synthesized S_OBJNAME and patched line offsets.
+            let (_, offsets) = names_stream(&["one.cc", "two.cc", "three.cc"]);
+            for (stream, module) in built.streams[FIRST_MODULE_STREAM..]
+                .iter()
+                .zip(fixture.iter().filter(|module| module.has_debug_info))
+            {
+                assert_eq!(
+                    *stream,
+                    module_stream(module, &local_name_map(&module.source_files, &offsets))
+                );
+            }
+
+            let mut modules = fixture.clone();
+            let streaming = prepare_streaming_pdb_with_block_size(
+                &image,
+                3,
+                7,
+                "large.pdb",
+                &mut modules,
+                &headers,
+                &prov,
+                &types,
+                &[],
+                &[],
+                &publics,
+                None,
+                block_size,
+            );
+            let mut dirty = vec![0xaa; streaming.msf_len()];
+            let guid = streaming.write_msf_and_finalize(&mut dirty);
+            assert_eq!(built.guid, guid);
+            assert_eq!(reference.len(), dirty.len());
+            assert_eq!(reference.iter().zip(&dirty).position(|(a, b)| a != b), None);
+            if block_size == 4096 {
+                assert!(built.layout.blocks > block_size + 2);
+                assert!(
+                    dirty[(block_size + 1) * block_size..(block_size + 3) * block_size]
+                        .iter()
+                        .all(|&byte| byte == 0xff)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_symbol_records_parallel_matches_serial() {
+        let public_names: Vec<_> = (0..5200)
+            .map(|i| format!("public_{i:04}_{}", "x".repeat(i % 5)).into_bytes())
+            .collect();
+        let oversized = vec![b'x'; 0x1_0000];
+        let publics: Vec<_> = public_names
+            .iter()
+            .map(Vec::as_slice)
+            .chain([&[][..], oversized.as_slice()])
+            .enumerate()
+            .map(|(i, name)| PublicSymbol {
+                name,
+                section: (i % 4 + 1) as u16,
+                offset: i as u32 / 2,
+                is_function: i % 2 == 0,
+            })
+            .collect();
+        let modules: Vec<_> = (0..75)
+            .map(|i| {
+                let mut module = test_module("test.obj");
+                module.has_debug_info = i != 63;
+                test_procedure(format!("global_{i}").as_bytes(), 1, &mut module.symbols);
+                test_procedure(b"discarded", 0, &mut module.symbols);
+                push_record(&mut module.symbols, 0x0006, &[]);
+                test_procedure(b"duplicate", 2, &mut module.symbols);
+                module
+            })
+            .collect();
+        let (serial_bytes, serial_publics, serial_addresses, serial_names) =
+            build_symbol_records(&publics, &modules, 1);
+        let (parallel_bytes, parallel_publics, parallel_addresses, parallel_names) =
+            build_symbol_records(&publics, &modules, 8);
+        assert_eq!(serial_bytes, parallel_bytes);
+        assert_eq!(serial_publics, parallel_publics);
+        assert_eq!(serial_addresses, parallel_addresses);
+        assert_eq!(serial_names.len(), 74 * 2);
+        assert_eq!(serial_names, parallel_names);
+    }
+
+    #[test]
+    fn jam_crc_matches_bitwise_reference_across_lengths_and_alignments() {
+        let bytes: Vec<u8> = (0..4099).map(|i| (i * 31 + i / 7) as u8).collect();
+        for offset in 0..4 {
+            // LLVM's PDB CRC starts at zero and omits the final inversion.
+            let mut expected = 0u32;
+            assert_eq!(jam_crc32(&bytes[offset..offset]), expected);
+            for (i, &byte) in bytes[offset..][..4096].iter().enumerate() {
+                expected ^= u32::from(byte);
+                for _ in 0..8 {
+                    expected = (expected >> 1) ^ (0xedb8_8320 & (expected & 1).wrapping_neg());
+                }
+                let len = i + 1;
+                assert_eq!(
+                    jam_crc32(&bytes[offset..offset + len]),
+                    expected,
+                    "offset {offset}, length {len}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_types_ghash_fused_hash_matches_type_hash_index_and_multi_fallback() {
+        // Store padding outside the declared length, as type_records permits.
+        let named_type = |kind: u16, name: &[u8]| {
+            let mut record = Vec::new();
+            put16(&mut record, (7 + name.len()) as u16);
+            put16(&mut record, kind);
+            put32(&mut record, 0);
+            record.extend_from_slice(name);
+            record.push(0);
+            while !record.len().is_multiple_of(4) {
+                record.push(0xf0 + (4 - record.len() % 4) as u8);
+            }
+            record
+        };
+        let mut ghash_records = Vec::new();
+        for kind in [0x150a, 0x1605] {
+            // The short record's padding reaches 8192, while its declared
+            // span ends at 8190. Only declared spans induce an offset pair.
+            ghash_records.push(named_type(kind, &vec![b'x'; 8171]));
+            ghash_records.push(named_type(kind, b"x"));
+            for i in 0..1030 {
+                ghash_records.push(named_type(kind, format!("cv_{i:04}").as_bytes()));
+            }
+        }
+        let ghash: Vec<_> = (0..ghash_records.len() as u64)
+            .flat_map(|i| ((i % 64) << 58 | i).to_le_bytes())
+            .collect();
+        let fallback_type = named_type(0x150a, b"fallback");
+        let fallback_id = named_type(0x1605, b"fallback");
+        let mut function_id = Vec::new();
+        put16(&mut function_id, 14);
+        put16(&mut function_id, 0x1601);
+        put32(&mut function_id, 0);
+        put32(&mut function_id, 0x1000);
+        function_id.extend_from_slice(b"fn\0\xf1");
+        let pruned_type = named_type(0x150a, b"pruned");
+        let records = [
+            ghash_records.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            vec![&fallback_type, &fallback_id, &function_id],
+            vec![&fallback_type, &pruned_type],
+            vec![],
+        ];
+        let ghashes = [Some(ghash.as_slice()), None, None, None];
+        let keep = [vec![true; ghash_records.len()], vec![true; 3], vec![true, false], vec![]];
+
+        let serial = merge_types_ghash_with_workers(&records, &ghashes, &keep, 1);
+        let parallel = merge_types_ghash_with_workers(&records, &ghashes, &keep, 4);
+        assert_eq!(serial.tpi, parallel.tpi);
+        assert_eq!(serial.ipi, parallel.ipi);
+        assert_eq!(serial.tpi_end, parallel.tpi_end);
+        assert_eq!(serial.ipi_end, parallel.ipi_end);
+        assert_eq!(serial.maps, parallel.maps);
+        assert_eq!(serial.function_types, parallel.function_types);
+        assert_eq!(parallel.maps[1][0], parallel.maps[2][0]);
+        assert_eq!(parallel.maps[2][1], (false, 0));
+        assert_eq!(parallel.function_types[1].get(&0x1002), Some(&0x1000));
+        for merged in [&serial, &parallel] {
+            for (body, fused) in [(&merged.tpi, &merged.tpi_hash), (&merged.ipi, &merged.ipi_hash)]
+            {
+                let (bytes, values, pairs) = fused.as_ref().expect("aligned records fuse hashing");
+                assert_eq!(fused.as_ref(), Some(&type_hash_index(body)));
+                assert!(*pairs > 1);
+                assert!(
+                    bytes[*values..].as_chunks::<8>().0.iter().all(|pair| u32_at(pair, 4) != 8180),
+                    "external padding does not induce an index pair",
+                );
+            }
+        }
+
+        // A record slice that actually omits the padding uses the fallback.
+        let unpadded = &ghash_records[1][..10];
+        let unpadded_records = [vec![unpadded]];
+        let merged = merge_types_ghash_with_workers(
+            &unpadded_records,
+            &[Some(&ghash[..8])],
+            &[vec![true]],
+            1,
+        );
+        assert_eq!(merged.tpi, unpadded);
+        assert!(merged.tpi_hash.is_none());
+        assert_eq!(type_hash_index(&merged.tpi).1, 4);
+    }
+
+    #[test]
+    fn fix_scope_links_body_matches_fix_scope_links() {
+        let mut body = Vec::new();
+        for kind in [0x1110, 0x114d, 0x1103] {
+            // Twelve bytes on disk, including one byte of external padding.
+            put16(&mut body, 9);
+            put16(&mut body, kind);
+            body.extend_from_slice(&[0xff; 8]);
+        }
+        for kind in [0x0006, 0x114e, 0x0006] {
+            put16(&mut body, 2);
+            put16(&mut body, kind);
+        }
+        let mut stream = vec![4, 0, 0, 0];
+        stream.extend_from_slice(&body);
+        fix_scope_links(&mut stream);
+        fix_scope_links_body(&mut body);
+        assert_eq!(body, stream[4..]);
+        assert_eq!((u32_at(&body, 4), u32_at(&body, 8)), (0, 48));
+        assert_eq!((u32_at(&body, 16), u32_at(&body, 20)), (4, 44));
+        assert_eq!((u32_at(&body, 28), u32_at(&body, 32)), (16, 40));
+    }
 
     fn u32_at(bytes: &[u8], at: usize) -> u32 {
         u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
@@ -2875,12 +5024,79 @@ mod tests {
     }
 
     #[test]
+    fn the_container_uses_the_requested_block_size() {
+        let block_size = 8192;
+        let (file, _) = build_with_block_size(
+            &[],
+            1,
+            0x1234_5678,
+            "x.pdb",
+            sample(),
+            &headers(),
+            &Provenance { producer: "mold", cwd: "c", exe: "e", pdb: "x.pdb", cmd: "c e x.pdb" },
+            &TypeStreams::default(),
+            &[],
+            &[],
+            &[],
+            None,
+            block_size,
+        );
+        assert!(file.starts_with(MAGIC));
+        assert_eq!(u32_at(&file, 32) as usize, block_size);
+        assert_eq!(u32_at(&file, 36), 2);
+        let blocks = u32_at(&file, 40) as usize;
+        assert_eq!(file.len(), blocks * block_size);
+        let fpm = &file[2 * block_size..3 * block_size];
+        assert!((0..blocks).all(|bit| fpm[bit / 8] & (1 << (bit % 8)) == 0));
+        assert_ne!(fpm[blocks / 8] & (1 << (blocks % 8)), 0);
+        let map = u32_at(&file, 52) as usize;
+        let dir = u32_at(&file, map * block_size) as usize;
+        assert_eq!(u32_at(&file, dir * block_size) as usize, FIRST_MODULE_STREAM + 3);
+    }
+
+    #[test]
+    fn streams_and_directory_skip_fpm_blocks_across_intervals() {
+        // Place the directory at block 32768, one block before an FPM pair.
+        let stream_blocks = BLOCK * 8 - 4 - 2 * 7;
+        let file = assemble_msf(&[vec![0x5a; stream_blocks * BLOCK]], BLOCK);
+        let blocks = u32_at(&file, 40) as usize;
+        assert!(blocks > BLOCK * 8);
+        let page = |block: usize| &file[block * BLOCK..(block + 1) * BLOCK];
+        let map = page(u32_at(&file, 52) as usize);
+        assert_eq!(u32_at(map, 0), 32768);
+        assert_eq!(u32_at(map, 4), 32771);
+        let dir_size = u32_at(&file, 44) as usize;
+        let mut directory = Vec::new();
+        for index in 0..dir_size.div_ceil(BLOCK) {
+            let block = u32_at(map, index * 4) as usize;
+            assert!(!matches!(block % BLOCK, 1 | 2));
+            directory.extend_from_slice(page(block));
+        }
+        assert_eq!(u32_at(&directory, 4) as usize, stream_blocks * BLOCK);
+        for index in 0..stream_blocks {
+            let block = u32_at(&directory, 8 + index * 4) as usize;
+            assert!(!matches!(block % BLOCK, 1 | 2));
+            assert_eq!(page(block)[0], 0x5a);
+        }
+        assert_eq!(u32_at(&directory, 8 + (4096 - 4) * 4), 4096);
+        assert_eq!(u32_at(&directory, 8 + (4096 - 3) * 4), 4099);
+        for (interval, base) in (0..blocks - 1).step_by(BLOCK).enumerate() {
+            assert!(page(base + 1).iter().all(|&byte| byte == 0xff));
+            let fpm = page(base + 2);
+            for bit in 0..BLOCK * 8 {
+                let free = fpm[bit / 8] & (1 << (bit % 8)) != 0;
+                assert_eq!(free, interval * BLOCK * 8 + bit >= blocks);
+            }
+        }
+    }
+
+    #[test]
     fn the_file_table_lists_each_source_file_once() {
         // The DBI's file info substream: the counts, one index and one count per
         // module, an offset per file, then the names. Measured byte for byte
         // against `lld-link`'s 84 bytes in 段階4-B-xxxi.
         let mut first = sample();
-        first[0].source_files = vec!["C:\\work\\one.c".to_owned()];
+        first[0].source_files = vec![Cow::Borrowed("C:\\work\\one.c")];
         first[0].source_file_count = 1;
         let table = file_info_stream(&first);
         assert_eq!(u16::from_le_bytes([table[0], table[1]]), 1, "one module");
@@ -3195,7 +5411,7 @@ mod tests {
 
     #[test]
     fn the_global_names_table_holds_its_names_then_their_offsets() {
-        let names = vec!["C:\\a.c".to_string()];
+        let names = vec!["C:\\a.c"];
         let (bytes, offsets) = names_stream(&names);
         assert_eq!(u32_at(&bytes, 0), 0xEFFE_EFFE, "the signature opens the table");
         assert_eq!(u32_at(&bytes, 4), 1, "hash version 1");
@@ -3208,7 +5424,7 @@ mod tests {
         assert_eq!(u32_at(&bytes, hash + 4), 1, "the empty string at offset 1 is registered");
         assert_eq!(u32_at(&bytes, hash + 8), 2, "then the name's offset");
         assert_eq!(u32_at(&bytes, bytes.len() - 4), 2, "the name count closes the table");
-        assert_eq!(offsets[names[0].as_str()], 2, "the map says where the name is");
+        assert_eq!(offsets[names[0]], 2, "the map says where the name is");
         // An object's own table puts that same name at 1, and the module's
         // checksum entry has to be moved to the shared table's place.
         assert_eq!(
@@ -3583,5 +5799,289 @@ mod tests {
         let end_of_record = 4 + 2 + len;
         assert_eq!(u32_at(&stream, end_of_record), 0, "GlobalRefsSize is not the last word");
         assert_eq!(stream.len(), end_of_record + 4, "the stream does not end after it");
+    }
+
+    #[test]
+    fn parse_ghashes_validates_header_and_count() {
+        let mut buf = Vec::new();
+        put32(&mut buf, 0x0133_C9C5);
+        put16(&mut buf, 0);
+        put16(&mut buf, 2);
+        buf.extend_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
+        buf.extend_from_slice(&0x5555_6666_7777_8888u64.to_le_bytes());
+        assert_eq!(parse_ghashes(&buf, 2), Some(&buf[8..]));
+        assert_eq!(parse_ghashes(&buf, 1), None, "record count mismatch must be rejected");
+        assert_eq!(parse_ghashes(&buf[..7], 0), None, "short header must be rejected");
+
+        let mut bad_magic = buf.clone();
+        bad_magic[0] ^= 0xff;
+        assert_eq!(parse_ghashes(&bad_magic, 2), None);
+
+        let mut bad_alg = buf.clone();
+        bad_alg[6] = 0;
+        bad_alg[7] = 0;
+        assert_eq!(parse_ghashes(&bad_alg, 2), None);
+    }
+
+    #[test]
+    fn remap_input_ghashes_matches_the_full_merge_for_reordered_and_pruned_records() {
+        let arglist = [6, 0, 0x01, 0x12, 0, 0, 0, 0]; // LF_ARGLIST
+        let pointer = [10, 0, 0x02, 0x10, 0x74, 0, 0, 0, 0x0c, 0, 1, 0]; // LF_POINTER
+        let type_record = |kind, first: u32, second: u32, last: &[u8]| {
+            let mut body = Vec::new();
+            put32(&mut body, first);
+            put32(&mut body, second);
+            body.extend_from_slice(last);
+            let mut record = Vec::new();
+            push_record(&mut record, kind, &body);
+            record
+        };
+        let procedure = type_record(0x1008, 0x74, 0, &0x1000u32.to_le_bytes());
+        let moved_procedure = type_record(0x1008, 0x74, 0, &0x1001u32.to_le_bytes());
+        let func_id = type_record(0x1601, 0, 0x1002, b"f\0");
+        let moved_func_id = type_record(0x1601, 0, 0x1003, b"f\0");
+        let dead_id = type_record(0x1601, 0, 0x1002, b"dead\0");
+        let novel_dead_id = type_record(0x1601, 0, 0x1003, b"novel_dead\0");
+
+        // The pointer and function ID deliberately share a hash in different streams.
+        let hashes: Vec<_> = [1u64, 2, 3, 2, 4].into_iter().flat_map(u64::to_le_bytes).collect();
+        let changed_hashes: Vec<_> =
+            [2u64, 1, 1, 3, 2, 5].into_iter().flat_map(u64::to_le_bytes).collect();
+        let records = [
+            vec![arglist.as_slice(), &pointer, &procedure, &func_id, &dead_id],
+            vec![
+                pointer.as_slice(),
+                &arglist,
+                &arglist,
+                &moved_procedure,
+                &moved_func_id,
+                &novel_dead_id,
+            ],
+        ];
+        let ghashes = [Some(hashes.as_slice()), Some(changed_hashes.as_slice())];
+        let keep =
+            [vec![true, true, true, true, false], vec![true, true, false, true, true, false]];
+        let base = merge_types_ghash(&records[..1], &ghashes[..1], &keep[..1]);
+        let index = build_type_ghash_index(&records[..1], &ghashes[..1], &keep[..1], &base.maps);
+        let full = merge_types_ghash(&records, &ghashes, &keep);
+        assert_eq!(base.tpi, full.tpi);
+        assert_eq!(base.ipi, full.ipi);
+        for (oi, input) in records.iter().enumerate() {
+            let (row, function_types) =
+                remap_input_ghashes(&index, input, ghashes[oi].unwrap(), &keep[oi]).unwrap();
+            assert_eq!(row, full.maps[oi]);
+            assert_eq!(function_types, full.function_types[oi]);
+        }
+        assert_eq!(
+            full.maps[1],
+            [
+                (false, 0x1001),
+                (false, 0x1000),
+                (false, 0),
+                (false, 0x1002),
+                (true, 0x1000),
+                (false, 0)
+            ]
+        );
+        assert_eq!(full.function_types[0].get(&0x1003), Some(&0x1002));
+        assert_eq!(full.function_types[1].get(&0x1004), Some(&0x1003));
+        assert_eq!(full.function_types[1].len(), 1, "the novel pruned function ID was skipped");
+    }
+
+    #[test]
+    fn remap_input_ghashes_rejects_new_kept_hashes_wrong_streams_and_malformed_input() {
+        let arglist = [6, 0, 0x01, 0x12, 0, 0, 0, 0]; // LF_ARGLIST
+        let string_id = [10, 0, 0x05, 0x16, 0, 0, 0, 0, b'a', 0, 0xf2, 0xf1]; // LF_STRING_ID
+        let records = [vec![arglist.as_slice(), &string_id]];
+        let tpi_hash = 1u64.to_le_bytes();
+        let ipi_hash = 2u64.to_le_bytes();
+        let hashes = [tpi_hash, ipi_hash].concat();
+        let ghashes = [Some(hashes.as_slice())];
+        let keep = [vec![true, true]];
+        let base = merge_types_ghash(&records, &ghashes, &keep);
+        let index = build_type_ghash_index(&records, &ghashes, &keep, &base.maps);
+        let remap =
+            |record: &[u8], hash: &[u8]| remap_input_ghashes(&index, &[record], hash, &[true]);
+
+        assert_eq!(remap(&arglist, &3u64.to_le_bytes()), None, "novel hash");
+        assert_eq!(remap(&arglist, &ipi_hash), None, "hash exists only in IPI");
+        assert_eq!(remap(&string_id, &tpi_hash), None, "hash exists only in TPI");
+        assert_eq!(remap(&arglist, &tpi_hash[..7]), None, "truncated hash");
+        assert_eq!(remap(&arglist, &hashes), None, "extra hash");
+        assert_eq!(remap(&arglist[..3], &tpi_hash), None, "truncated kept record");
+    }
+
+    #[test]
+    fn build_type_ghash_index_keeps_the_first_mapped_index() {
+        let record = [6, 0, 0x01, 0x12, 0, 0, 0, 0];
+        let records = [vec![record.as_slice(); 5], vec![record.as_slice()]];
+        let hashes: Vec<_> = [1u64, 1, 1, 2, 3].into_iter().flat_map(u64::to_le_bytes).collect();
+        let ghashes = [Some(hashes.as_slice()), Some(&hashes[..8])];
+        let keep = [vec![true, true, true, false, true], vec![true]];
+        let maps = [vec![(false, 0), (false, 0x1000), (false, 0x1001), (false, 0x1002)]];
+        let index = build_type_ghash_index(&records, &ghashes, &keep, &maps);
+        assert_eq!(index.tpi.len(), 1);
+        assert_eq!(index.tpi.get(&1), Some(&0x1000));
+        assert!(index.ipi.is_empty());
+    }
+
+    #[test]
+    fn merge_types_ghash_dedups_differing_local_type_indices_and_supports_mixed_fallback() {
+        // Helper to build a 4-byte aligned CodeView type record.
+        let make_rec = |kind: u16, payload: &[u8]| -> Vec<u8> {
+            let mut body = Vec::new();
+            let raw_len = 2 + payload.len();
+            let padded_total = (2 + raw_len).next_multiple_of(4);
+            put16(&mut body, (padded_total - 2) as u16);
+            put16(&mut body, kind);
+            body.extend_from_slice(payload);
+            while body.len() < padded_total {
+                body.push(0xf0 + (padded_total - body.len()) as u8);
+            }
+            body
+        };
+        let make_pointer = |referent: u32| -> Vec<u8> {
+            let mut p = Vec::new();
+            put32(&mut p, referent);
+            put32(&mut p, 0x0001_000C); // 64-bit pointer attrs
+            make_rec(0x1002, &p) // LF_POINTER
+        };
+        let make_string_id = |s: &[u8]| -> Vec<u8> {
+            let mut p = Vec::new();
+            put32(&mut p, 0);
+            p.extend_from_slice(s);
+            p.push(0);
+            make_rec(0x1605, &p) // LF_STRING_ID (IPI)
+        };
+
+        // Input 0 (GHASH): [0x1000 = ptr(int32), 0x1001 = ptr(0x1000), 0x1002 = string_id("a")]
+        let a0 = make_pointer(0x0074);
+        let a1 = make_pointer(0x1000);
+        let a2 = make_string_id(b"a");
+        // Input 1 (GHASH): [0x1000 = ptr(uint32), 0x1001 = ptr(int32), 0x1002 = ptr(0x1001), 0x1003 = string_id("a")]
+        // Note: `b2` is semantically identical to `a1` (int**) even though its raw
+        // local referent is `0x1001` instead of `0x1000`!
+        let b0 = make_pointer(0x0075);
+        let b1 = make_pointer(0x0074);
+        let b2 = make_pointer(0x1001);
+        let b3 = make_string_id(b"a");
+        // Input 2 (NO GHASH fallback): [0x1000 = ptr(int64)]
+        let c0 = make_pointer(0x0076);
+
+        let h_int_ptr = 0xaaaa_0000_0000_0001u64;
+        let h_int_ptr_ptr = 0xbbbb_0000_0000_0002u64;
+        let h_uint_ptr = 0xcccc_0000_0000_0003u64;
+        let h_str_a = 0xdddd_0000_0000_0004u64;
+
+        let mut gh0 = Vec::new();
+        for h in [h_int_ptr, h_int_ptr_ptr, h_str_a] {
+            gh0.extend_from_slice(&h.to_le_bytes());
+        }
+        let mut gh1 = Vec::new();
+        for h in [h_uint_ptr, h_int_ptr, h_int_ptr_ptr, h_str_a] {
+            gh1.extend_from_slice(&h.to_le_bytes());
+        }
+
+        let records: Vec<Vec<&[u8]>> = vec![
+            vec![a0.as_slice(), a1.as_slice(), a2.as_slice()],
+            vec![b0.as_slice(), b1.as_slice(), b2.as_slice(), b3.as_slice()],
+            vec![c0.as_slice()],
+        ];
+        let ghashes: Vec<Option<&[u8]>> = vec![Some(&gh0), Some(&gh1), None];
+        let keep = vec![vec![true, true, true], vec![true, true, true, true], vec![true]];
+
+        let merged = merge_types_ghash(&records, &ghashes, &keep);
+        // Unique TPI: a0 (0x1000), a1 (0x1001), b0 (0x1002), c0 (0x1003) -> 4 records!
+        assert_eq!(merged.tpi_end, 0x1004);
+        // Unique IPI: a2 (0x1000) -> 1 record!
+        assert_eq!(merged.ipi_end, 0x1001);
+        // Input 1's `b1` (int*) and `b2` (int**) must map onto Input 0's `0x1000` and `0x1001`!
+        assert_eq!(merged.maps[0], vec![(false, 0x1000), (false, 0x1001), (true, 0x1000)]);
+        assert_eq!(
+            merged.maps[1],
+            vec![(false, 0x1002), (false, 0x1000), (false, 0x1001), (true, 0x1000)]
+        );
+        // Fallback input 2's `c0` appended cleanly at 0x1003.
+        assert_eq!(merged.maps[2], vec![(false, 0x1003)]);
+        // Verify rewritten referent inside `a1` (second TPI record) points to `0x1000`.
+        let second_off = a0.len();
+        assert_eq!(u32_at(&merged.tpi, second_off + 4), 0x1000);
+
+        let index = build_type_ghash_index(&records, &ghashes, &keep, &merged.maps);
+        for (oi, hashes) in [gh0.as_slice(), gh1.as_slice()].into_iter().enumerate() {
+            let remapped = remap_input_ghashes(&index, &records[oi], hashes, &keep[oi]);
+            assert_eq!(
+                remapped,
+                Some((merged.maps[oi].clone(), merged.function_types[oi].clone()))
+            );
+        }
+        let fallback_hash = xxh3::xxh3_64(&c0).to_le_bytes();
+        assert_eq!(remap_input_ghashes(&index, &records[2], &fallback_hash, &keep[2]), None);
+    }
+
+    #[test]
+    fn file_info_stream_deduplicates_shared_paths() {
+        let mut mods = vec![sample().pop().unwrap(), sample().pop().unwrap()];
+        mods[0].referenced_files =
+            vec![Cow::Borrowed("C:\\src\\shared.h"), Cow::Borrowed("C:\\src\\a.cc")];
+        mods[1].referenced_files =
+            vec![Cow::Borrowed("C:\\src\\shared.h"), Cow::Borrowed("C:\\src\\b.cc")];
+        let table = file_info_stream(&mods);
+        // Header: NumModules(2) + NumSourceFiles(2) + ModIndices(4) + ModFileCounts(4) = 12 bytes
+        // FileNameOffsets: 4 * 4 = 16 bytes -> NamesBuffer starts at offset 28.
+        let off0 = u32_at(&table, 12);
+        let off1 = u32_at(&table, 16);
+        let off2 = u32_at(&table, 20);
+        let off3 = u32_at(&table, 24);
+        assert_eq!(off0, 0, "first path sits at offset 0");
+        assert_eq!(off2, off0, "shared header reuses deduplicated NamesBuffer offset");
+        assert_ne!(off1, off3);
+        let names = &table[28..];
+        assert!(names.starts_with(b"C:\\src\\shared.h\0C:\\src\\a.cc\0C:\\src\\b.cc\0"));
+    }
+
+    #[test]
+    fn parallel_symbol_records_and_hash_index_match_serial_byte_for_byte() {
+        let owned_names: Vec<Vec<u8>> = (0..5000usize)
+            .map(|i| {
+                if i % 7 == 0 {
+                    format!("Sym_MixedCase_{i:04}_Dup{}", i % 13).into_bytes()
+                } else if i % 11 == 0 {
+                    format!("sym_mixedcase_{i:04}_dup{}", i % 13).into_bytes()
+                } else if i % 29 == 0 {
+                    // Include non-ASCII UTF-8 bytes to exercise the non-ASCII branch.
+                    format!("sym_utf8_α_{i}").into_bytes()
+                } else {
+                    format!("?func_{i}@@YAHXZ").into_bytes()
+                }
+            })
+            .collect();
+        let publics: Vec<PublicSymbol<'_>> = owned_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| PublicSymbol {
+                name: name.as_slice(),
+                section: ((i % 4) + 1) as u16,
+                offset: (i as u32) * 16,
+                is_function: i % 2 == 0,
+            })
+            .collect();
+        let modules: Vec<Module<'_>> = Vec::new();
+
+        let (rec_s, mut pub_s, mut addr_s, mut proc_s) =
+            build_symbol_records(&publics, &modules, 1);
+        let (rec_p, mut pub_p, mut addr_p, mut proc_p) =
+            build_symbol_records(&publics, &modules, 4);
+        assert_eq!(rec_s, rec_p, "S_PUB32 records must match byte-for-byte");
+        assert_eq!(addr_s, addr_p, "public addresses must match");
+        assert_eq!(proc_s.len(), proc_p.len());
+        addr_s.sort_unstable();
+        addr_p.sort_unstable();
+        assert_eq!(addr_s, addr_p);
+
+        let hash_s = symbol_hash_index(&mut pub_s);
+        let hash_p = symbol_hash_index_parallel(&mut pub_p, 4);
+        assert_eq!(hash_s, hash_p, "GSI/PSI hash index must match serial byte-for-byte");
+        let _ = (&mut proc_s, &mut proc_p);
     }
 }

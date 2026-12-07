@@ -85,6 +85,7 @@ pub struct Archive<'a> {
     /// The member the archiver writes as its symbol table: MSVC names it `/`
     /// and lists, for every defined name, where the member defining it begins.
     pub index: Option<&'a [u8]>,
+    pub thin: bool,
 }
 
 impl<'a> Archive<'a> {
@@ -94,7 +95,8 @@ impl<'a> Archive<'a> {
         if !is_archive(bytes) {
             return Err(malformed(0));
         }
-        let mut pos = THIN_MAGIC.len();
+        let thin = bytes.starts_with(THIN_MAGIC);
+        let mut pos = MAGIC.len();
         let mut strtab: &'a [u8] = &[];
         // Names are resolved after the walk: MSVC puts the `//` table first,
         // but a member may reference it before or after, and an archiver
@@ -111,35 +113,36 @@ impl<'a> Archive<'a> {
                 Some(size) => size,
                 None => return Err(malformed(pos)),
             };
-            let end = pos + HEADER_SIZE + size;
-            if end > bytes.len() {
-                return Err(ArchiveError::Truncated { name: name.to_owned(), offset: pos });
-            }
             let field = header[..16].trim_ascii_end();
-            let data = &bytes[pos + HEADER_SIZE..end];
-            if field.starts_with(b"//") {
-                strtab = data;
-            } else if field == b"/" && index.is_none() {
-                // The first such member is the symbol index. `libcmt.lib` holds
-                // a second one -- measured: the index at 37,117 bytes and another
-                // `/` member at 38,883 -- and taking the last of them read a
-                // nonsense count and left the link to scan every member instead.
-                index = Some(data);
+            let is_special = field == b"/" || field == b"//" || field == b"/SYM64/";
+            if !thin || is_special {
+                let end = pos + HEADER_SIZE + size;
+                if end > bytes.len() {
+                    return Err(ArchiveError::Truncated { name: name.to_owned(), offset: pos });
+                }
+                let data = &bytes[pos + HEADER_SIZE..end];
+                if field.starts_with(b"//") {
+                    strtab = data;
+                } else if field == b"/" && index.is_none() {
+                    index = Some(data);
+                }
+                raw.push((field, data, pos));
+                pos = end + (end & 1);
+            } else {
+                raw.push((field, &[], pos));
+                pos += HEADER_SIZE;
             }
-            raw.push((field, data, pos));
-            // Members begin on an even byte, which an odd-sized one can pad.
-            pos = end + (end & 1);
         }
 
         let members = raw
             .into_iter()
             .filter_map(|(field, data, offset)| {
-                let name = member_name(field, strtab)?;
-                let (is_object, is_import) = classify(data);
+                let name = member_name(field, strtab, thin)?;
+                let (is_object, is_import) = if thin { (true, false) } else { classify(data) };
                 Some(Member { name, data, offset, is_object, is_import })
             })
             .collect();
-        Ok(Archive { name: name.to_owned(), members, index })
+        Ok(Archive { name: name.to_owned(), members, index, thin })
     }
 
     /// The archive's own symbol index: a defined name and the position, among
@@ -175,7 +178,7 @@ impl<'a> Archive<'a> {
             };
             let name = &names[..end];
             names = &names[end + 1..];
-            if let Some(position) = heads.iter().position(|&head| head == rva) {
+            if let Ok(position) = heads.binary_search(&rva) {
                 out.push((name, position));
             }
         }
@@ -190,7 +193,7 @@ impl<'a> Archive<'a> {
 
 /// The name a member header stores, with MSVC's spellings resolved. None for
 /// a pseudo-member: the symbol index (`/`) and the long-name table (`//`).
-fn member_name<'a>(field: &'a [u8], strtab: &'a [u8]) -> Option<Vec<u8>> {
+fn member_name<'a>(field: &'a [u8], strtab: &'a [u8], thin: bool) -> Option<Vec<u8>> {
     if let Some(rest) = field.strip_prefix(b"/") {
         if rest.is_empty() {
             return None;
@@ -203,6 +206,12 @@ fn member_name<'a>(field: &'a [u8], strtab: &'a [u8]) -> Option<Vec<u8>> {
         // by llvm-ar.
         let offset = decimal(rest)?;
         let start = strtab.get(offset..)?;
+        let terminator = start.iter().position(|&b| b == b'\n' || b == 0);
+        if thin || terminator.is_some_and(|end| start[end] == b'\n') {
+            let name = &start[..terminator.unwrap_or(start.len())];
+            let name = name.strip_suffix(b"\r").unwrap_or(name);
+            return Some(name.strip_suffix(b"/").unwrap_or(name).to_vec());
+        }
         let end = start.iter().position(|&b| b == b'/' || b == 0).unwrap_or(start.len());
         return Some(start[..end].to_vec());
     }
@@ -230,6 +239,16 @@ fn classify(data: &[u8]) -> (bool, bool) {
         return (false, false);
     }
     let header = record_from_bytes::<FileHeader>(data);
+    if header.machine.get() == crate::consts::IMAGE_FILE_MACHINE_UNKNOWN {
+        return (
+            header.size_of_optional_header.get() == 0
+                && (header.number_of_sections.get() > 0
+                    || (header.pointer_to_symbol_table.get() as usize
+                        >= std::mem::size_of::<FileHeader>()
+                        && header.number_of_symbols.get() > 0)),
+            false,
+        );
+    }
     if !matches!(
         header.machine.get(),
         crate::consts::IMAGE_FILE_MACHINE_AMD64
@@ -271,6 +290,15 @@ fn decimal(field: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
     use mold_common::bytes::display;
+
+    #[test]
+    fn machine_unknown_requires_an_object_header() {
+        let mut bytes = vec![0; 20];
+        assert_eq!(classify(&bytes), (false, false));
+        bytes[8..12].copy_from_slice(&20u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(classify(&bytes), (true, false));
+    }
 
     /// Builds an archive in memory the way an archiver writes one, so the
     /// reader is tested against the layout rather than against a file that
@@ -471,5 +499,57 @@ mod tests {
             a.members.iter().map(|m| String::from_utf8_lossy(&m.name).into_owned()).collect();
         assert_eq!(names, ["a", "b"]);
         assert_eq!(a.members[0].data.len(), 7);
+    }
+    fn external_header(name: &[u8], size: usize) -> Vec<u8> {
+        let mut header = member(name, &[]);
+        let size = size.to_string();
+        header[48..58].fill(b' ');
+        header[48..48 + size.len()].copy_from_slice(size.as_bytes());
+        header
+    }
+
+    #[test]
+    fn thin_members_are_external_and_the_index_resolves_them() {
+        let names = b"sub/first.obj/\nsub/second.obj/\n";
+        let mut index = 2u32.to_be_bytes().to_vec();
+        let first = 8 + member(b"/", &[0; 25]).len() + member(b"//", names).len();
+        index.extend_from_slice(&(first as u32).to_be_bytes());
+        index.extend_from_slice(&((first + HEADER_SIZE) as u32).to_be_bytes());
+        index.extend_from_slice(b"first\0second\0");
+        let mut bytes = THIN_MAGIC.to_vec();
+        bytes.extend(member(b"/", &index));
+        bytes.extend(member(b"//", names));
+        bytes.extend(external_header(b"/0", 25000));
+        bytes.extend(external_header(b"/15", 30000));
+        let parsed = Archive::parse("thin.lib", &bytes).unwrap();
+        assert!(parsed.thin);
+        assert_eq!(
+            parsed.members.iter().map(|m| m.name.as_slice()).collect::<Vec<_>>(),
+            [b"sub/first.obj".as_slice(), b"sub/second.obj".as_slice()]
+        );
+        assert!(parsed.members.iter().all(|m| m.is_object && !m.is_import && m.data.is_empty()));
+        assert_eq!(parsed.symbols(), [(b"first".as_slice(), 0), (b"second".as_slice(), 1)]);
+    }
+
+    #[test]
+    fn thin_inline_special_members_must_not_be_truncated() {
+        for name in [b"/".as_slice(), b"//".as_slice()] {
+            let mut bytes = THIN_MAGIC.to_vec();
+            bytes.extend(external_header(name, 25000));
+            assert!(matches!(
+                Archive::parse("thin.lib", &bytes),
+                Err(ArchiveError::Truncated { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn thin_malformed_headers_are_refused() {
+        let mut bytes = THIN_MAGIC.to_vec();
+        bytes.extend([b' '; HEADER_SIZE]);
+        assert!(matches!(
+            Archive::parse("thin.lib", &bytes),
+            Err(ArchiveError::MalformedHeader { .. })
+        ));
     }
 }

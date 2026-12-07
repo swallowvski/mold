@@ -191,6 +191,15 @@ impl MappedFile {
         }
     }
 
+    /// Opens a file and hands the operating system's reason back to the
+    /// caller instead of answering a missing file with `None`. A caller that
+    /// words the failure itself -- the way `tests/elf/io-error.sh` asks the
+    /// diagnostic to carry the reason the OS gave -- needs what [`Self::open`]
+    /// hides; callers that only probe for a name keep using `open`.
+    pub fn try_open(path: impl AsRef<Path>) -> io::Result<&'static Self> {
+        Self::open_impl(path.as_ref())
+    }
+
     /// Opens a file that must exist.
     pub fn must_open(path: impl AsRef<Path>) -> &'static Self {
         let path = path.as_ref();

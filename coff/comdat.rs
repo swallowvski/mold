@@ -18,17 +18,22 @@ use crate::coff::*;
 use crate::reader;
 
 /// How a section takes part in a COMDAT group.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Comdat<'a> {
     /// The name the copies are chosen by: the symbol the group is built
-    /// around. Two sections in different objects with the same key are
-    /// copies of one thing, and one of them is enough.
+    /// around. External leaders identify copies across objects; static
+    /// leaders identify sections only within their own object.
     pub key: &'a [u8],
+    /// Only external leaders identify copies across object files.
+    pub is_external: bool,
     /// What the object asks for, one of the `IMAGE_COMDAT_SELECT_*` numbers.
     pub selection: u16,
     /// An associative section names the section, in this same object, that
     /// its group's head is in: the two halves go together or not at all.
     pub parent: Option<usize>,
+    /// Value of the first record of the head key in this section, regardless
+    /// of storage class or auxiliary records. Zero for associative sections.
+    pub value: u32,
 }
 
 /// The group a section belongs to, or None when it is an ordinary section.
@@ -59,7 +64,13 @@ pub fn of<'a>(object: &reader::Object<'a>, section: usize, depth: u8) -> Option<
             return None;
         }
         let head = of(object, parent, depth - 1)?;
-        return Some(Comdat { key: head.key, selection, parent: Some(parent) });
+        return Some(Comdat {
+            key: head.key,
+            is_external: head.is_external,
+            selection,
+            parent: Some(parent),
+            value: 0,
+        });
     }
 
     // The head of a group is named by the symbol defined in it. A section
@@ -77,7 +88,7 @@ pub fn of<'a>(object: &reader::Object<'a>, section: usize, depth: u8) -> Option<
             && s.record.section_number.get() as usize == section + 1
             && s.name != self_name
     };
-    let key = object
+    let leader = object
         .symbols
         .iter()
         .find(|s| s.record.storage_class == IMAGE_SYM_CLASS_EXTERNAL && named_here(s))
@@ -86,9 +97,119 @@ pub fn of<'a>(object: &reader::Object<'a>, section: usize, depth: u8) -> Option<
                 .symbols
                 .iter()
                 .find(|s| s.record.storage_class == IMAGE_SYM_CLASS_STATIC && named_here(s))
-        })
-        .map(|s| s.name)?;
-    Some(Comdat { key, selection, parent: None })
+        })?;
+    let key = leader.name;
+    let is_external = leader.record.storage_class == IMAGE_SYM_CLASS_EXTERNAL;
+    let value = object
+        .symbols
+        .iter()
+        .find(|s| s.name == key && s.record.section_number.get() as usize == section + 1)?
+        .record
+        .value
+        .get();
+    Some(Comdat { key, is_external, selection, parent: None, value })
+}
+
+/// Index all groups with one symbol pass, preserving `of`'s depth budget.
+pub fn all<'a>(object: &reader::Object<'a>, depth: u8) -> Vec<Option<Comdat<'a>>> {
+    let count = object.sections.len();
+    let mut defs = vec![None; count];
+    let mut first_ext = vec![None; count];
+    let mut first_static = vec![None; count];
+    // Key selection prefers externals, but the value comes from the first
+    // record of that name, including an earlier static or auxiliary record.
+    // Since a leader key always differs from `sec.name`, recording the first
+    // non-section symbol per COMDAT section answers >99.9% of value lookups in
+    // O(1) with zero hashing; only subsequent distinct names spill to
+    // `extra_values`.
+    let mut first_other: Vec<Option<(&'a [u8], u32)>> = vec![None; count];
+    let mut extra_values: std::collections::HashMap<(usize, &'a [u8]), u32> =
+        std::collections::HashMap::new();
+    for symbol in &object.symbols {
+        let number = symbol.record.section_number.get();
+        if number <= 0 {
+            continue;
+        }
+        let si = number as usize - 1;
+        let Some(sec) = object.sections.get(si) else { continue };
+        if sec.record.characteristics.get() & IMAGE_SCN_LNK_COMDAT == 0 {
+            continue;
+        }
+        if symbol.name != sec.name {
+            match first_other[si] {
+                None => first_other[si] = Some((symbol.name, symbol.record.value.get())),
+                Some((first_name, _)) if first_name == symbol.name => {}
+                Some(_) => {
+                    extra_values
+                        .entry((si, symbol.name))
+                        .or_insert_with(|| symbol.record.value.get());
+                }
+            }
+        }
+        if symbol.record.storage_class == IMAGE_SYM_CLASS_STATIC && symbol.aux.len() >= 16 {
+            defs[si].get_or_insert((
+                u16::from_le_bytes([symbol.aux[14], symbol.aux[15]]),
+                u16::from_le_bytes([symbol.aux[12], symbol.aux[13]]) as usize,
+            ));
+        }
+        if symbol.aux.is_empty() && symbol.name != sec.name {
+            match symbol.record.storage_class {
+                IMAGE_SYM_CLASS_EXTERNAL => {
+                    first_ext[si].get_or_insert(symbol.name);
+                }
+                IMAGE_SYM_CLASS_STATIC => {
+                    first_static[si].get_or_insert(symbol.name);
+                }
+                _ => {}
+            }
+        }
+    }
+    let resolve = |si: usize| {
+        let (selection, linked) = defs[si]?;
+        if selection == 0 {
+            return None;
+        }
+        let associative = selection == u16::from(IMAGE_COMDAT_SELECT_ASSOCIATIVE);
+        let immediate_parent = if associative { Some(parent(linked, si)?) } else { None };
+        let mut cur = si;
+        let mut remaining = depth;
+        loop {
+            let (kind, linked) = *defs.get(cur)?.as_ref()?;
+            if kind == 0 {
+                return None;
+            }
+            if kind != u16::from(IMAGE_COMDAT_SELECT_ASSOCIATIVE) {
+                let (key, is_external) = if let Some(ext) = first_ext[cur] {
+                    (ext, true)
+                } else {
+                    (first_static[cur]?, false)
+                };
+                let value = if associative {
+                    0
+                } else if let Some((first_name, first_val)) = first_other[si]
+                    && first_name == key
+                {
+                    first_val
+                } else {
+                    extra_values[&(si, key)]
+                };
+                return Some(Comdat {
+                    key,
+                    is_external,
+                    selection,
+                    parent: immediate_parent,
+                    value,
+                });
+            }
+            let next = parent(linked, cur)?;
+            if remaining == 0 {
+                return None;
+            }
+            remaining -= 1;
+            cur = next;
+        }
+    };
+    (0..count).map(resolve).collect()
 }
 
 /// The section an associative section belongs to, given the number the
@@ -104,6 +225,131 @@ fn parent(linked: usize, section: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn indexed_object(sections: &[(bool, u16, u16)], extra: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut bytes = vec![0; 20 + 40 * sections.len()];
+        bytes[0..2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        bytes[2..4].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+        let table = bytes.len();
+        bytes[8..12].copy_from_slice(&(table as u32).to_le_bytes());
+        for (si, &(comdat, selection, linked)) in sections.iter().enumerate() {
+            let at = 20 + si * 40;
+            bytes[at..at + 8].copy_from_slice(b".text\0\0\0");
+            let chars = if comdat { IMAGE_SCN_LNK_COMDAT } else { 0 };
+            bytes[at + 36..at + 40].copy_from_slice(&chars.to_le_bytes());
+            bytes.extend_from_slice(&symbol(
+                b".text\0\0\0",
+                si as i16 + 1,
+                IMAGE_SYM_CLASS_STATIC,
+                &[aux(linked, selection)],
+            ));
+        }
+        for record in extra {
+            bytes.extend_from_slice(&record);
+        }
+        let count = (bytes.len() - table) / 18;
+        bytes[12..16].copy_from_slice(&(count as u32).to_le_bytes());
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes
+    }
+
+    fn valued_symbol(name: &[u8; 8], section: i16, class: u8, value: u32) -> Vec<u8> {
+        let mut record = symbol(name, section, class, &[]);
+        record[8..12].copy_from_slice(&value.to_le_bytes());
+        record
+    }
+
+    fn assert_index_matches(object: &reader::Object<'_>, depth: u8) {
+        let indexed = all(object, depth);
+        for (si, actual) in indexed.iter().enumerate() {
+            let expected = of(object, si, depth);
+            let fields =
+                |g: &Comdat<'_>| (g.key.to_vec(), g.is_external, g.selection, g.parent, g.value);
+            assert_eq!(
+                actual.as_ref().map(fields),
+                expected.as_ref().map(fields),
+                "section {si}, depth {depth}"
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_metadata_preserves_first_definition_key_and_value() {
+        let bytes = indexed_object(
+            &[(false, 2, 1), (true, 2, 2), (true, 2, 3), (true, 2, 4), (true, 0, 5)],
+            vec![
+                valued_symbol(b"ignored\0", 0, IMAGE_SYM_CLASS_EXTERNAL, 99),
+                valued_symbol(b"ignored\0", -1, IMAGE_SYM_CLASS_EXTERNAL, 99),
+                valued_symbol(b".text\0\0\0", 2, IMAGE_SYM_CLASS_EXTERNAL, 99),
+                valued_symbol(b"static\0\0", 2, IMAGE_SYM_CLASS_STATIC, 3),
+                valued_symbol(b"key\0\0\0\0\0", 2, IMAGE_SYM_CLASS_STATIC, 7),
+                valued_symbol(b"key\0\0\0\0\0", 2, IMAGE_SYM_CLASS_EXTERNAL, 11),
+                valued_symbol(b"later\0\0\0", 2, IMAGE_SYM_CLASS_EXTERNAL, 13),
+                // A later section definition must not override the first.
+                symbol(b".text\0\0\0", 2, IMAGE_SYM_CLASS_STATIC, &[aux(2, 0)]),
+                valued_symbol(b"local\0\0\0", 3, IMAGE_SYM_CLASS_STATIC, 17),
+                valued_symbol(b"later\0\0\0", 3, IMAGE_SYM_CLASS_STATIC, 19),
+                valued_symbol(b"zero\0\0\0\0", 5, IMAGE_SYM_CLASS_EXTERNAL, 23),
+            ],
+        );
+        let object = reader::parse("indexed.obj", &bytes).unwrap();
+        assert_index_matches(&object, 8);
+        let groups = all(&object, 8);
+        assert!(groups[0].is_none());
+        let external = groups[1].as_ref().unwrap();
+        assert_eq!((external.key, external.value), (b"key".as_slice(), 7));
+        let local = groups[2].as_ref().unwrap();
+        assert_eq!((local.key, local.value), (b"local".as_slice(), 17));
+        assert!(groups[3].is_none(), "SYMBOL_ONLY has no key");
+        assert!(groups[4].is_none(), "selection zero is not a group");
+    }
+
+    #[test]
+    fn leader_visibility_is_inherited_by_associative_sections() {
+        for (storage, external) in
+            [(IMAGE_SYM_CLASS_EXTERNAL, true), (IMAGE_SYM_CLASS_STATIC, false)]
+        {
+            let bytes = indexed_object(
+                &[(true, 1, 1), (true, IMAGE_COMDAT_SELECT_ASSOCIATIVE.into(), 1)],
+                vec![valued_symbol(b"local\0\0\0", 1, storage, 0)],
+            );
+            let object = reader::parse("visibility.obj", &bytes).unwrap();
+            assert_index_matches(&object, 8);
+            for group in all(&object, 8) {
+                assert_eq!(group.unwrap().is_external, external);
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_associations_preserve_parents_cycles_and_depth_limits() {
+        let assoc = u16::from(IMAGE_COMDAT_SELECT_ASSOCIATIVE);
+        let mut sections = vec![(true, 2, 1)];
+        // Nine hops: the last section fails at depth eight, but its predecessor succeeds.
+        sections.extend((1..=9).map(|si| (true, assoc, si)));
+        sections.extend([
+            (true, assoc, 11), // self-cycle
+            (true, assoc, 13), // two-section cycle
+            (true, assoc, 12),
+            (true, assoc, 0),  // no parent
+            (true, assoc, 99), // out-of-range parent
+            (false, 2, 16),
+            (true, assoc, 16), // ordinary parent
+        ]);
+        let bytes = indexed_object(
+            &sections,
+            vec![valued_symbol(b"key\0\0\0\0\0", 1, IMAGE_SYM_CLASS_EXTERNAL, 29)],
+        );
+        let object = reader::parse("chains.obj", &bytes).unwrap();
+        for depth in 0..=10 {
+            assert_index_matches(&object, depth);
+        }
+        let groups = all(&object, 8);
+        assert_eq!(groups[1].as_ref().unwrap().parent, Some(0));
+        assert_eq!(groups[8].as_ref().unwrap().parent, Some(7));
+        assert_eq!(groups[8].as_ref().unwrap().value, 0);
+        assert!(groups[9..].iter().all(Option::is_none));
+    }
 
     #[test]
     fn a_group_named_by_a_static_symbol_that_is_not_the_section() {

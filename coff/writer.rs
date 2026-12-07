@@ -60,23 +60,58 @@ pub struct DirectoryRef {
 #[derive(Debug, Clone)]
 pub struct Options {
     pub machine: u16,
-    /// The entry point: what the loader starts executing.
-    pub entry: EntryRef,
+    pub timestamp: u32,
+    pub dynamic_base: bool,
+    /// The entry point: what the loader starts executing. A DLL built by a
+    /// runtime that has no startup routine in the link has none at all, and
+    /// the loader treats a zeroed entry as "nothing to start" -- `lld-link`
+    /// writes 0 for a `/DLL` whose default `DllMainCRTStartup` no input
+    /// defines, which is every Rust proc-macro DLL (段階 FIELD-1A).
+    pub entry: Option<EntryRef>,
     pub subsystem: u16,
+    /// `/DLL`: the image is a library, not a program.
+    pub is_dll: bool,
     /// `/FIXED`: no base relocations, so the loader maps the image at its
     /// preferred base or refuses to run it.
     pub is_fixed: bool,
+    /// `/DRIVER:UPONLY`: sets `IMAGE_FILE_UP_SYSTEM_ONLY` (`0x4000`) in
+    /// `FileHeader.Characteristics`.
+    pub up_system_only: bool,
+    /// `/DRIVER:WDM`: sets `IMAGE_DLLCHARACTERISTICS_WDM_DRIVER` (`0x2000`) in
+    /// `OptionalHeader.DllCharacteristics`.
+    pub wdm_driver: bool,
     /// `/NXCOMPAT[:YES|:NO]`: whether the image declares itself able to run
     /// with data execution prevention on. `lld-link` leaves the bit set by
     /// default and clears it for `/NXCOMPAT:NO`, measured as `0x8160` and
     /// `0x8060` for the same input.
     pub nx_compat: bool,
+    /// `/GUARD:CF`: the image says control-flow checking is on. Measured on
+    /// both reference linkers the bit goes up even when no guard function
+    /// table follows, because modern inputs carry nothing to build one from
+    /// (段階 FIELD-1D).
+    pub guard_cf: bool,
     /// Bytes of uninitialized (`.bss`-like) sections: they occupy memory but
     /// store nothing in the file.
     pub uninitialized_data: u32,
     pub image_base: u64,
+    /// `/STACK:<reserve>[,<commit>]`: the stack sizes the loader reads out of
+    /// the header. A link that says nothing keeps the measured defaults, and
+    /// the loader treats a zero commit as "commit the whole reserve" --
+    /// whether the value actually steers the running stack is out of a
+    /// linker's hands (`COFF-TEST coff-headers.sh`, 未確認).
+    pub stack_reserve: u64,
+    pub stack_commit: u64,
+    /// `/HEAP:<reserve>[,<commit>]`: the same pair for the process heap.
+    pub heap_reserve: u64,
+    pub heap_commit: u64,
     pub section_alignment: u32,
     pub file_alignment: u32,
+    /// What the image declares about the Windows it runs under. The
+    /// subsystem option carries both pairs and `/OSVERSION` the operating
+    /// system one alone; a link that says nothing declares 6.0, as both
+    /// references do (`COFF-TEST coff-subsystem-version.sh`).
+    pub operating_system_version: (u16, u16),
+    pub subsystem_version: (u16, u16),
     /// The import directory table, when the image imports anything.
     pub imports: Option<DirectoryRef>,
     /// The other entries the header names: each is a `DataDirectory` index
@@ -94,6 +129,9 @@ pub struct Options {
 pub struct OutputSection {
     pub name: Vec<u8>,
     pub characteristics: u32,
+    /// Initialized prefix supplied directly by the caller.
+    pub deferred_len: usize,
+    /// Synthetic bytes following the deferred prefix.
     pub contents: Vec<u8>,
     /// Bytes the section occupies in memory and not in the file: the
     /// uninitialized tail of `.bss`. The loader leaves that part zero, which
@@ -108,6 +146,7 @@ impl OutputSection {
         Self {
             name,
             characteristics,
+            deferred_len: 0,
             contents: Vec::new(),
             virtual_extra: 0,
             rva: 0,
@@ -115,9 +154,13 @@ impl OutputSection {
         }
     }
 
+    pub fn raw_len(&self) -> usize {
+        self.deferred_len + self.contents.len()
+    }
+
     /// The extent of the section as the loader sees it.
     pub fn virtual_len(&self) -> usize {
-        self.contents.len() + self.virtual_extra as usize
+        self.raw_len() + self.virtual_extra as usize
     }
 }
 
@@ -139,28 +182,20 @@ pub fn place(options: &Options, sections: &mut [OutputSection]) -> Result<Layout
     if sections.is_empty() {
         return Err(write_error!("an image with no sections cannot be loaded"));
     }
-    for section in sections.iter() {
-        if section.name.len() > 8 {
+    if let Some(entry) = options.entry {
+        if entry.section >= sections.len() {
             return Err(write_error!(
-                "section {}: a name of {} bytes does not fit an image header; long names are an \
-                 object-file feature",
-                String::from_utf8_lossy(&section.name),
-                section.name.len()
+                "the entry point names section {}, which the image does not have",
+                entry.section
             ));
         }
-    }
-    if options.entry.section >= sections.len() {
-        return Err(write_error!(
-            "the entry point names section {}, which the image does not have",
-            options.entry.section
-        ));
-    }
-    if options.entry.offset as usize >= sections[options.entry.section].contents.len() {
-        return Err(write_error!(
-            "the entry point is at offset {:#x} of a section that holds {} bytes",
-            options.entry.offset,
-            sections[options.entry.section].contents.len()
-        ));
+        if entry.offset as usize >= sections[entry.section].raw_len() {
+            return Err(write_error!(
+                "the entry point is at offset {:#x} of a section that holds {} bytes",
+                entry.offset,
+                sections[entry.section].raw_len()
+            ));
+        }
     }
     if let Some(dir) = options.imports {
         let Some(section) = sections.get(dir.section) else {
@@ -169,12 +204,12 @@ pub fn place(options: &Options, sections: &mut [OutputSection]) -> Result<Layout
                 dir.section
             ));
         };
-        if dir.offset as usize + dir.size as usize > section.contents.len() {
+        if dir.offset as usize + dir.size as usize > section.raw_len() {
             return Err(write_error!(
                 "the import directory at offset {:#x} with {} bytes runs past the {} bytes of {}",
                 dir.offset,
                 dir.size,
-                section.contents.len(),
+                section.raw_len(),
                 String::from_utf8_lossy(&section.name)
             ));
         }
@@ -201,13 +236,13 @@ pub fn place(options: &Options, sections: &mut [OutputSection]) -> Result<Layout
                 dir.section
             ));
         };
-        if dir.offset as usize + dir.size as usize > section.contents.len() {
+        if dir.offset as usize + dir.size as usize > section.raw_len() {
             return Err(write_error!(
                 "data directory {} at offset {:#x} with {} bytes runs past the {} bytes of {}",
                 index,
                 dir.offset,
                 dir.size,
-                section.contents.len(),
+                section.raw_len(),
                 String::from_utf8_lossy(&section.name)
             ));
         }
@@ -227,11 +262,19 @@ pub fn place(options: &Options, sections: &mut [OutputSection]) -> Result<Layout
         ));
     }
 
+    // A section that holds nothing -- no file bytes and no zero-filled
+    // extent -- has no header: `link.exe` leaves an empty `.bss` out of the
+    // table, and a `VirtualSize` of zero in a header is refused outright by
+    // the loader (measured: such an image fails to start with
+    // ERROR_BAD_EXE_FORMAT). It keeps an rva all the same, which is where
+    // the symbols placed in it resolve to -- addresses of size zero, the
+    // ones a `rustc` size-zero static is pointed at (段階 FIELD-2).
+    let table_len = sections.iter().filter(|section| section.virtual_len() > 0).count();
     let headers_len = DOS_STUB_SIZE
         + 4
         + size_of::<FileHeader>()
         + size_of::<OptionalHeader64>()
-        + sections.len() * size_of::<SectionHeader>();
+        + table_len * size_of::<SectionHeader>();
     let size_of_headers = align_to(headers_len as u64, options.file_alignment as u64) as u32;
 
     // Walk the image twice: once to place the sections in both address
@@ -249,30 +292,41 @@ pub fn place(options: &Options, sections: &mut [OutputSection]) -> Result<Layout
         section.rva = rva;
         // A section with no bytes in the file has no place in the file: its
         // whole extent is the zero-filled tail the loader provides.
-        section.file_offset = if section.contents.is_empty() { 0 } else { offset };
+        section.file_offset = if section.raw_len() == 0 { 0 } else { offset };
         rva = align_to(rva as u64 + section.virtual_len() as u64, options.section_alignment as u64)
             as u32;
-        offset =
-            align_to(offset as u64 + section.contents.len() as u64, options.file_alignment as u64)
-                as u32;
+        offset = align_to(offset as u64 + section.raw_len() as u64, options.file_alignment as u64)
+            as u32;
     }
     let size_of_image = align_to(rva as u64, options.section_alignment as u64) as u32;
     let file_len = offset as usize;
 
     // The entry point can only be named once the sections have RVAs.
-    let entry_rva = sections[options.entry.section].rva + options.entry.offset;
+    // A DLL without one -- no `/ENTRY:` and no startup routine in the link --
+    // keeps the field zero, which is the loader's spelling of "nothing to
+    // start" (段階 FIELD-1A).
+    let entry_rva = options.entry.map_or(0, |entry| sections[entry.section].rva + entry.offset);
 
     Ok(Layout { entry_rva, size_of_image, size_of_headers, file_len })
 }
 
 /// Serializes the headers and the contents of the already-placed sections.
 pub fn write(options: &Options, layout: &Layout, sections: &[OutputSection]) -> Vec<u8> {
+    let mut out = vec![0u8; layout.file_len];
+    write_into(options, layout, sections, &mut out);
+    out
+}
+
+/// Serializes the headers and section contents directly into a pre-sized,
+/// output buffer. Deferred prefixes retain their existing bytes.
+pub fn write_into(options: &Options, layout: &Layout, sections: &[OutputSection], out: &mut [u8]) {
+    assert_eq!(out.len(), layout.file_len);
     let mut code_size = 0u64;
     let mut init_size = 0u64;
     let mut base_of_code = 0u32;
     for section in sections.iter() {
         let ch = section.characteristics;
-        let aligned = align_to(section.contents.len() as u64, options.file_alignment as u64);
+        let aligned = align_to(section.raw_len() as u64, options.file_alignment as u64);
         if ch & IMAGE_SCN_CNT_CODE != 0 {
             code_size += aligned;
             if base_of_code == 0 {
@@ -283,7 +337,7 @@ pub fn write(options: &Options, layout: &Layout, sections: &[OutputSection]) -> 
         }
     }
 
-    let mut out = vec![0u8; layout.file_len];
+    out[..layout.size_of_headers as usize].fill(0);
 
     // The DOS stub: the loader only needs `MZ` and e_lfanew, the offset of
     // the COFF headers. The bytes between are the little program that says the
@@ -305,15 +359,19 @@ pub fn write(options: &Options, layout: &Layout, sections: &[OutputSection]) -> 
 
     let file = FileHeader {
         machine: U16::new(options.machine),
-        number_of_sections: U16::new(sections.len() as u16),
-        time_date_stamp: U32::new(0),
+        number_of_sections: U16::new(
+            sections.iter().filter(|section| section.virtual_len() > 0).count() as u16,
+        ),
+        time_date_stamp: U32::new(options.timestamp),
         pointer_to_symbol_table: U32::new(0),
         number_of_symbols: U32::new(0),
         size_of_optional_header: U16::new(size_of::<OptionalHeader64>() as u16),
         characteristics: U16::new(
             IMAGE_FILE_EXECUTABLE_IMAGE
                 | IMAGE_FILE_LARGE_ADDRESS_AWARE
-                | if options.is_fixed { IMAGE_FILE_RELOCS_STRIPPED } else { 0 },
+                | if options.is_dll { IMAGE_FILE_DLL } else { 0 }
+                | if options.is_fixed { IMAGE_FILE_RELOCS_STRIPPED } else { 0 }
+                | if options.up_system_only { IMAGE_FILE_UP_SYSTEM_ONLY } else { 0 },
         ),
     };
     file.write(&mut out[at + 4..]);
@@ -344,25 +402,31 @@ pub fn write(options: &Options, layout: &Layout, sections: &[OutputSection]) -> 
         image_base: U64::new(options.image_base),
         section_alignment: U32::new(options.section_alignment),
         file_alignment: U32::new(options.file_alignment),
-        major_operating_system_version: U16::new(6),
-        minor_operating_system_version: U16::new(0),
+        major_operating_system_version: U16::new(options.operating_system_version.0),
+        minor_operating_system_version: U16::new(options.operating_system_version.1),
         major_image_version: U16::new(0),
         minor_image_version: U16::new(0),
-        major_subsystem_version: U16::new(6),
-        minor_subsystem_version: U16::new(0),
+        major_subsystem_version: U16::new(options.subsystem_version.0),
+        minor_subsystem_version: U16::new(options.subsystem_version.1),
         size_of_image: U32::new(layout.size_of_image),
         size_of_headers: U32::new(layout.size_of_headers),
         subsystem: U16::new(options.subsystem),
         dll_characteristics: U16::new(
             if options.nx_compat { IMAGE_DLLCHARACTERISTICS_NX_COMPAT } else { 0 }
+                | if options.wdm_driver { IMAGE_DLLCHARACTERISTICS_WDM_DRIVER } else { 0 }
+                | if options.guard_cf { IMAGE_DLLCHARACTERISTICS_GUARD_CF } else { 0 }
                 | IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE
                 | IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA
-                | if options.is_fixed { 0 } else { IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE },
+                | if !options.is_fixed && options.dynamic_base {
+                    IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE
+                } else {
+                    0
+                },
         ),
-        size_of_stack_reserve: U64::new(1024 * 1024),
-        size_of_stack_commit: U64::new(4096),
-        size_of_heap_reserve: U64::new(1024 * 1024),
-        size_of_heap_commit: U64::new(4096),
+        size_of_stack_reserve: U64::new(options.stack_reserve),
+        size_of_stack_commit: U64::new(options.stack_commit),
+        size_of_heap_reserve: U64::new(options.heap_reserve),
+        size_of_heap_commit: U64::new(options.heap_commit),
         number_of_rva_and_sizes: U32::new(IMAGE_NUMBEROF_DIRECTORY_ENTRIES as u32),
         data_directories: directories,
         ..Default::default()
@@ -371,19 +435,28 @@ pub fn write(options: &Options, layout: &Layout, sections: &[OutputSection]) -> 
 
     let mut at = at + 4 + size_of::<FileHeader>() + size_of::<OptionalHeader64>();
     for section in sections.iter() {
+        // Empty groups get no row in the table, matching the `NumberOfSections`
+        // the header declares (段階 FIELD-2).
+        if section.virtual_len() == 0 {
+            continue;
+        }
         let mut hdr = SectionHeader {
             name: [0; 8],
             virtual_size: U32::new(section.virtual_len() as u32),
             virtual_address: U32::new(section.rva),
             size_of_raw_data: U32::new(align_to(
-                section.contents.len() as u64,
+                section.raw_len() as u64,
                 options.file_alignment as u64,
             ) as u32),
             pointer_to_raw_data: U32::new(section.file_offset),
             characteristics: U32::new(section.characteristics),
             ..Default::default()
         };
-        hdr.name[..section.name.len()].copy_from_slice(&section.name);
+        // PE image section headers hold an 8-byte name without a COFF string table;
+        // `lld-link` and `link.exe` truncate longer names to 8 bytes while keeping
+        // distinct long-named sections separate.
+        let n = section.name.len().min(hdr.name.len());
+        hdr.name[..n].copy_from_slice(&section.name[..n]);
         hdr.write(&mut out[at..]);
         at += size_of::<SectionHeader>();
     }
@@ -393,23 +466,54 @@ pub fn write(options: &Options, layout: &Layout, sections: &[OutputSection]) -> 
             + 4
             + size_of::<FileHeader>()
             + size_of::<OptionalHeader64>()
-            + sections.len() * size_of::<SectionHeader>()
+            + sections.iter().filter(|s| s.virtual_len() > 0).count() * size_of::<SectionHeader>()
     );
     debug_assert!(at <= layout.size_of_headers as usize);
 
-    for section in sections.iter() {
+    // Scatter section contents into disjoint ranges of `out`. When the image
+    // is large, split large sections into 2 MiB chunks and copy concurrently.
+    let copy_parallel = layout.file_len >= 1024 * 1024
+        && std::thread::available_parallelism().map_or(1, |n| n.get()) > 1;
+    let mut cursor = layout.size_of_headers as usize;
+    let mut rest = &mut out[cursor..];
+    let mut jobs: Vec<(&[u8], &mut [u8])> = Vec::new();
+    const CHUNK: usize = 2 * 1024 * 1024;
+    for section in sections {
+        let raw_len = section.raw_len();
+        if raw_len == 0 {
+            continue;
+        }
         let from = section.file_offset as usize;
-        out[from..from + section.contents.len()].copy_from_slice(&section.contents);
-        if section.characteristics & IMAGE_SCN_CNT_CODE != 0 {
-            // Padding inside a code section is `int3`, so falling off the
-            // end of a function traps instead of running zeroes.
-            let to = from
-                + align_to(section.contents.len() as u64, options.file_alignment as u64) as usize;
-            out[from + section.contents.len()..to].fill(0xcc);
+        let aligned = align_to(raw_len as u64, options.file_alignment as u64) as usize;
+        let pad_byte = if section.characteristics & IMAGE_SCN_CNT_CODE != 0 { 0xcc } else { 0 };
+        let (gap, after_gap) = rest.split_at_mut(from - cursor);
+        gap.fill(0);
+        let (sec_buf, after) = after_gap.split_at_mut(aligned);
+        rest = after;
+        cursor = from + aligned;
+        let (body, pad) = sec_buf.split_at_mut(raw_len);
+        pad.fill(pad_byte);
+        let tail = &mut body[section.deferred_len..];
+        if copy_parallel {
+            jobs.extend(section.contents.chunks(CHUNK).zip(tail.chunks_mut(CHUNK)));
+        } else {
+            tail.copy_from_slice(&section.contents);
         }
     }
-
-    out
+    rest.fill(0);
+    if !jobs.is_empty() {
+        std::thread::scope(|scope| {
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+            let per_worker = jobs.len().div_ceil(workers);
+            for batch in jobs.chunks_mut(per_worker) {
+                scope.spawn(move || {
+                    for (src, dst) in batch {
+                        dst.copy_from_slice(src);
+                    }
+                });
+            }
+        });
+    }
 }
 
 /// Places and writes in one step, for callers that need no relocation
@@ -435,17 +539,48 @@ mod tests {
         section
     }
 
+    #[test]
+    fn write_preserves_deferred_code_and_places_tail_and_padding() {
+        let options = options();
+        for tail_len in [3, 2 * 1024 * 1024 + 3] {
+            let mut section = text_section();
+            section.deferred_len = 4;
+            section.contents = vec![0xc3; tail_len];
+            let mut sections = [section];
+            let placement = place(&options, &mut sections).unwrap();
+            let mut out = vec![0xa5; placement.file_len];
+            write_into(&options, &placement, &sections, &mut out);
+            let from = sections[0].file_offset as usize;
+            assert_eq!(&out[from..from + 4], &[0xa5; 4]);
+            let end = from + 4 + tail_len;
+            assert_eq!(&out[from + 4..end], sections[0].contents);
+            assert_eq!(&out[end..], vec![0xcc; options.file_alignment as usize - 7]);
+        }
+    }
+
     fn options() -> Options {
         Options {
             machine: IMAGE_FILE_MACHINE_AMD64,
-            entry: EntryRef { section: 0, offset: 0 },
+            timestamp: 0,
+            dynamic_base: true,
+            entry: Some(EntryRef { section: 0, offset: 0 }),
             subsystem: IMAGE_SUBSYSTEM_WINDOWS_CUI,
+            is_dll: false,
             is_fixed: true,
+            up_system_only: false,
+            wdm_driver: false,
             nx_compat: true,
+            guard_cf: false,
             uninitialized_data: 0,
             image_base: DEFAULT_IMAGE_BASE,
+            stack_reserve: DEFAULT_STACK_RESERVE,
+            stack_commit: DEFAULT_COMMIT,
+            heap_reserve: DEFAULT_STACK_RESERVE,
+            heap_commit: DEFAULT_COMMIT,
             section_alignment: DEFAULT_SECTION_ALIGNMENT,
             file_alignment: DEFAULT_FILE_ALIGNMENT,
+            operating_system_version: (6, 0),
+            subsystem_version: (6, 0),
             imports: None,
             directories: Vec::new(),
         }
@@ -535,7 +670,7 @@ mod tests {
         for section in sections.iter_mut() {
             section.contents = b"contents".to_vec();
         }
-        let options = Options { entry: EntryRef { section: 0, offset: 0 }, ..options() };
+        let options = Options { entry: Some(EntryRef { section: 0, offset: 0 }), ..options() };
         let layout = place(&options, &mut sections).unwrap();
         let headers_len = DOS_STUB_SIZE
             + 4
@@ -669,12 +804,33 @@ mod tests {
     }
 
     #[test]
-    fn an_unexpressible_layout_is_refused() {
-        // A long section name belongs to an object file, not an image.
-        let mut sections = vec![OutputSection::new(b".text$.chunk".to_vec(), IMAGE_SCN_CNT_CODE)];
-        let err = build(&options(), &mut sections).expect_err("a long name was written");
-        assert!(err.to_string().contains("does not fit an image header"), "{err}");
+    fn long_section_names_are_truncated_to_eight_bytes_and_stay_separate() {
+        let names = [b"flags_help_cold".as_slice(), b"protected_memory", b"protected_other"];
+        let mut sections = vec![text_section()];
+        sections[0].name = names[0].to_vec();
+        for name in &names[1..] {
+            let mut section = OutputSection::new(
+                name.to_vec(),
+                IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+            );
+            section.contents = vec![1, 0, 0, 0];
+            sections.push(section);
+        }
+        let out = build(&options(), &mut sections).unwrap();
+        let header = record_from_bytes::<FileHeader>(&out[DOS_STUB_SIZE + 4..]);
+        assert_eq!(header.number_of_sections.get(), 3);
+        let table = DOS_STUB_SIZE + 4 + size_of::<FileHeader>() + size_of::<OptionalHeader64>();
+        for (index, expected) in [b"flags_he", b"protecte", b"protecte"].iter().enumerate() {
+            assert_eq!(sections[index].name, names[index]);
+            let header = record_from_bytes::<SectionHeader>(
+                &out[table + index * size_of::<SectionHeader>()..],
+            );
+            assert_eq!(&header.name, *expected);
+        }
+    }
 
+    #[test]
+    fn an_unexpressible_layout_is_refused() {
         let mut sections = vec![text_section()];
         let mut opt = options();
         opt.file_alignment = 511;
@@ -688,13 +844,64 @@ mod tests {
 
         // An entry the layout cannot name is an error, not a zero.
         let mut opt = options();
-        opt.entry.section = 7;
+        opt.entry = Some(EntryRef { section: 7, offset: 0 });
         let err = build(&opt, &mut sections).expect_err("an entry outside the image was written");
         assert!(err.to_string().contains("which the image does not have"), "{err}");
 
         let mut opt = options();
-        opt.entry.offset = 999;
+        opt.entry = Some(EntryRef { section: 0, offset: 999 });
         let err = build(&opt, &mut sections).expect_err("an entry past a section was written");
         assert!(err.to_string().contains("that holds 6 bytes"), "{err}");
+    }
+
+    #[test]
+    fn up_system_only_sets_file_header_characteristic_bit() {
+        for (is_dll, is_fixed, up_only, expected) in [
+            (false, true, false, 0x0023u16),
+            (false, true, true, 0x4023u16),
+            (false, false, true, 0x4022u16),
+            (true, false, false, 0x2022u16),
+            (true, false, true, 0x6022u16),
+        ] {
+            let mut sections = vec![text_section()];
+            let mut opt = options();
+            opt.is_dll = is_dll;
+            opt.is_fixed = is_fixed;
+            opt.up_system_only = up_only;
+            let out = build(&opt, &mut sections).unwrap();
+            let file = record_from_bytes::<FileHeader>(&out[DOS_STUB_SIZE + 4..]);
+            assert_eq!(
+                file.characteristics.get(),
+                expected,
+                "is_dll={is_dll} is_fixed={is_fixed} up_only={up_only}"
+            );
+        }
+    }
+
+    #[test]
+    fn wdm_driver_sets_dll_characteristic_bit() {
+        for (wdm, up_only, is_fixed, expect_fc, expect_dc_bit) in [
+            (false, false, true, 0x0023u16, 0u16),
+            (true, false, true, 0x0023u16, IMAGE_DLLCHARACTERISTICS_WDM_DRIVER),
+            (true, true, true, 0x4023u16, IMAGE_DLLCHARACTERISTICS_WDM_DRIVER),
+            (true, true, false, 0x4022u16, IMAGE_DLLCHARACTERISTICS_WDM_DRIVER),
+        ] {
+            let mut sections = vec![text_section()];
+            let mut opt = options();
+            opt.subsystem = IMAGE_SUBSYSTEM_NATIVE;
+            opt.is_fixed = is_fixed;
+            opt.up_system_only = up_only;
+            opt.wdm_driver = wdm;
+            let out = build(&opt, &mut sections).unwrap();
+            let file = record_from_bytes::<FileHeader>(&out[DOS_STUB_SIZE + 4..]);
+            let optional = record_from_bytes::<OptionalHeader64>(
+                &out[DOS_STUB_SIZE + 4 + size_of::<FileHeader>()..],
+            );
+            assert_eq!(file.characteristics.get(), expect_fc);
+            assert_eq!(
+                optional.dll_characteristics.get() & IMAGE_DLLCHARACTERISTICS_WDM_DRIVER,
+                expect_dc_bit
+            );
+        }
     }
 }

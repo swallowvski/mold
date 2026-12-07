@@ -186,6 +186,46 @@ fn a_debug_image_names_its_pdb_the_way_lld_does() {
     );
 }
 
+#[test]
+fn pdbaltpath_changes_only_the_codeview_path() {
+    let Some(tools) = tools() else {
+        eprintln!("skipped: no COFF assembler found (set MOLD_COFF_CLANG to clang)");
+        return;
+    };
+    let work = work(&tools, "rel32").expect("assemble the REL32 fixtures");
+    let answer = work.object("answer");
+    for (case, alt, expected, linkers) in [
+        ("basename", "/PDBALTPATH:%_PDB%", "real_name.pdb", &["mold", "lld"][..]),
+        ("literal", "/PDBALTPATH:custom_alt.pdb", "custom_alt.pdb", &["mold", "lld"][..]),
+        (
+            "repeated",
+            "/pdbAltPath:Alt\\%_pDb%-%_PDB%",
+            "Alt\\real_name.pdb-real_name.pdb",
+            &["mold"][..],
+        ),
+    ] {
+        for &linker in linkers {
+            let dir = work.dir.join(format!("{case}-{linker}"));
+            std::fs::create_dir(&dir).expect("create the link output directory");
+            let pdb = dir.join("real_name.pdb");
+            let out = dir.join(format!("{case}-{linker}.exe"));
+            let pdb_option = format!("/PDB:{}", pdb.display());
+            let options =
+                ["/ENTRY:answer", "/DEBUG", pdb_option.as_str(), "/PDBALTPATH:unused", alt];
+            if linker == "mold" {
+                link_ours_optioned(&work, &out, &options, &[&answer]);
+            } else if !link_reference_optioned(&tools, &work, &out, &options, &[&answer]) {
+                continue;
+            }
+            let info =
+                debug_info(&std::fs::read(out).expect("the image")).expect("CodeView record");
+            assert_eq!(&info.signature, b"RSDS");
+            assert_eq!(info.name, expected, "{linker} with {alt}");
+            assert!(pdb.is_file(), "{linker} did not write {}", pdb.display());
+        }
+    }
+}
+
 /// `/DEBUG` moves the default of `/OPT:REF` the way `lld-link`'s does: on the
 /// same CRT link, `/DEBUG` alone wrote 494,592 bytes -- what `/OPT:NOREF`
 /// writes -- while `/DEBUG /OPT:REF` wrote back the 107,008 bytes of the
@@ -230,4 +270,72 @@ fn a_debug_link_keeps_uncalled_code_unless_ref_is_said() {
     assert!(kept_size > collected_size, "/DEBUG left the discard pass on, unlike lld");
     assert_eq!(run_image(&kept), Some(42), "the uncollected image does not run");
     assert_eq!(run_image(&collected), Some(42), "the collected image does not run");
+}
+
+fn debug_entries(image: &[u8]) -> Vec<(u32, Vec<u8>)> {
+    let pe = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
+    let sections = u16::from_le_bytes(image[pe + 6..pe + 8].try_into().unwrap()) as usize;
+    let opt = pe + 24;
+    let opt_size = u16::from_le_bytes(image[pe + 20..pe + 22].try_into().unwrap()) as usize;
+    let table = opt + opt_size;
+    let dir_off = opt + 112 + 6 * 8;
+    let rva = u32::from_le_bytes(image[dir_off..dir_off + 4].try_into().unwrap());
+    let size = u32::from_le_bytes(image[dir_off + 4..dir_off + 8].try_into().unwrap()) as usize;
+    if rva == 0 || size == 0 {
+        return Vec::new();
+    }
+    let at = (0..sections)
+        .find_map(|i| {
+            let h = table + i * 40;
+            let s_size = u32::from_le_bytes(image[h + 8..h + 12].try_into().unwrap());
+            let s_rva = u32::from_le_bytes(image[h + 12..h + 16].try_into().unwrap());
+            let s_raw = u32::from_le_bytes(image[h + 20..h + 24].try_into().unwrap());
+            (s_rva..s_rva + s_size).contains(&rva).then(|| (s_raw + (rva - s_rva)) as usize)
+        })
+        .expect("debug directory RVA maps to a section");
+    let mut entries = Vec::new();
+    for slot in (0..size).step_by(28) {
+        let e = at + slot;
+        let kind = u32::from_le_bytes(image[e + 12..e + 16].try_into().unwrap());
+        let data_size = u32::from_le_bytes(image[e + 16..e + 20].try_into().unwrap()) as usize;
+        let raw_ptr = u32::from_le_bytes(image[e + 24..e + 28].try_into().unwrap()) as usize;
+        entries.push((kind, image[raw_ptr..raw_ptr + data_size].to_vec()));
+    }
+    entries
+}
+
+#[test]
+fn cetcompat_emits_extended_dll_characteristics_debug_entry() {
+    let Some(tools) = tools() else {
+        eprintln!("skipped: no COFF assembler found (set MOLD_COFF_CLANG to clang)");
+        return;
+    };
+    let work = work(&tools, "rel32").expect("assemble the REL32 fixtures");
+    let answer = work.object("answer");
+
+    for (tag, extra, expect_cv, expect_cet) in [
+        ("cet-only", &["/ENTRY:answer", "/CETCOMPAT"][..], false, true),
+        ("cet-debug", &["/ENTRY:answer", "/DEBUG", "/CETCOMPAT"][..], true, true),
+        ("cet-no", &["/ENTRY:answer", "/CETCOMPAT", "/CETCOMPAT:NO"][..], false, false),
+    ] {
+        for linker in ["mold", "lld"] {
+            let out = work.dir.join(format!("{tag}-{linker}.exe"));
+            if linker == "mold" {
+                link_ours_optioned(&work, &out, extra, &[&answer]);
+            } else if !link_reference_optioned(&tools, &work, &out, extra, &[&answer]) {
+                continue;
+            }
+            let image = std::fs::read(&out).expect("linked image");
+            let entries = debug_entries(&image);
+            let has_cv = entries.iter().any(|(k, b)| *k == 2 && b.starts_with(b"RSDS"));
+            let has_cet = entries
+                .iter()
+                .any(|(k, b)| *k == 20 && b.as_slice() == 1u32.to_le_bytes().as_slice());
+            assert_eq!(has_cv, expect_cv, "{linker} {tag}: CodeView mismatch ({entries:?})");
+            assert_eq!(has_cet, expect_cet, "{linker} {tag}: CET_COMPAT mismatch ({entries:?})");
+            if cfg!(windows) {
+                assert_eq!(run_image(&out), Some(42), "{linker} {tag} did not run");
+            }
+        }
+    }
 }

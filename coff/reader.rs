@@ -59,6 +59,9 @@ pub struct Object<'a> {
     /// counting auxiliary records, which is what a relocation's
     /// `symbol_table_index` counts.
     pub symbols: Vec<Symbol<'a>>,
+    /// Maps raw symbol record indices to positions in `symbols`.
+    /// Auxiliary records are marked with `u32::MAX`.
+    pub sym_index_to_pos: Vec<u32>,
     /// The string table, which holds names too long for a record.
     pub string_table: &'a [u8],
 }
@@ -76,14 +79,8 @@ impl<'a> Object<'a> {
     /// reading the auxiliary bytes as a symbol would invent a name and a
     /// section out of them.
     pub fn symbol_at(&self, record_index: usize) -> Option<&Symbol<'a>> {
-        // Symbols are kept in record order, so the last one beginning at or
-        // before this record is the only candidate.
-        let i = self.symbols.partition_point(|sym| sym.index <= record_index);
-        if i == 0 {
-            return None;
-        }
-        let sym = &self.symbols[i - 1];
-        (sym.index == record_index).then_some(sym)
+        let pos = *self.sym_index_to_pos.get(record_index)?;
+        self.symbols.get(pos as usize)
     }
 
     /// The weak externals this object carries, as pairs of the name it asks
@@ -95,10 +92,8 @@ impl<'a> Object<'a> {
     /// `cl.exe` points at the alternate itself -- in `libcmt.lib`,
     /// `??_Etype_info@@UEAAPEAXI@Z` (weak) points at
     /// `??_Gtype_info@@UEAAPEAXI@Z`, defined two records earlier in the same
-    /// member. Only that form is reported here: `clang` writes a record with
-    /// no section instead, and both `link.exe` and `lld-link` leave such a
-    /// name unresolved when nothing defines it, so the default encoded in its
-    /// name is not something to follow.
+    /// member. Clang can instead name an absolute default or an undefined
+    /// external that another object defines.
     /// The common definitions this object carries, as name and size in bytes.
     /// A link has to give one name as much room as the largest request asks
     /// for, and nothing else can answer the name.
@@ -119,10 +114,11 @@ impl<'a> Object<'a> {
             let Some(aux) = sym.aux.get(0..4) else { continue };
             let index = u32::from_le_bytes([aux[0], aux[1], aux[2], aux[3]]) as usize;
             let Some(alternate) = self.symbol_at(index) else { continue };
-            // A section number that is not positive names a place nowhere:
-            // such a record is a marker, not an answer.
-            if alternate.record.section_number.get() <= IMAGE_SYM_UNDEFINED
-                || alternate.name.is_empty()
+            // IMAGE_SYM_ABSOLUTE (-1), including Clang's value-0 `.weak`
+            // defaults, resolves to a constant target as in link.exe and
+            // lld-link. Undefined external aliases can be defined elsewhere.
+            // IMAGE_SYM_DEBUG (-2) is not a symbol target.
+            if alternate.record.section_number.get() == IMAGE_SYM_DEBUG || alternate.name.is_empty()
             {
                 continue;
             }
@@ -196,7 +192,7 @@ pub fn parse<'a>(name: &str, bytes: &'a [u8]) -> Result<Object<'a>, ReadError> {
 
     let file = record_from_bytes::<FileHeader>(bytes);
     let machine = file.machine.get();
-    if machine != IMAGE_FILE_MACHINE_AMD64 {
+    if machine != IMAGE_FILE_MACHINE_AMD64 && machine != IMAGE_FILE_MACHINE_UNKNOWN {
         let known = machine_name(machine).unwrap_or("unknown");
         return Err(read_error!(
             name,
@@ -253,10 +249,10 @@ pub fn parse<'a>(name: &str, bytes: &'a [u8]) -> Result<Object<'a>, ReadError> {
     };
 
     let records = records_from_bytes::<SymbolRecord>(sym_bytes);
-    let symbols = read_symbols(name, sym_bytes, records, string_table)?;
+    let (symbols, sym_index_to_pos) = read_symbols(name, sym_bytes, records, string_table)?;
     let sections = read_sections(name, bytes, shdrs, records.len(), string_table)?;
 
-    Ok(Object { machine, characteristics, sections, symbols, string_table })
+    Ok(Object { machine, characteristics, sections, symbols, sym_index_to_pos, string_table })
 }
 
 /// Walks the symbol records, taking each symbol's auxiliary records with it
@@ -266,8 +262,9 @@ fn read_symbols<'a>(
     sym_bytes: &'a [u8],
     records: &'a [SymbolRecord],
     string_table: &'a [u8],
-) -> Result<Vec<Symbol<'a>>, ReadError> {
-    let mut symbols = Vec::new();
+) -> Result<(Vec<Symbol<'a>>, Vec<u32>), ReadError> {
+    let mut symbols = Vec::with_capacity(records.len() * 3 / 4 + 8);
+    let mut sym_index_to_pos = Vec::with_capacity(records.len());
     let mut i = 0;
     while i < records.len() {
         let record = &records[i];
@@ -285,6 +282,7 @@ fn read_symbols<'a>(
         // them as bytes, since which fields they hold depends on the kind.
         let aux = &sym_bytes
             [(i + 1) * size_of::<SymbolRecord>()..(i + 1 + num_aux) * size_of::<SymbolRecord>()];
+        sym_index_to_pos.push(symbols.len() as u32);
         symbols.push(Symbol {
             index: i,
             name: symbol_name(name, record, string_table)?,
@@ -292,8 +290,9 @@ fn read_symbols<'a>(
             aux,
         });
         i += num_aux + 1;
+        sym_index_to_pos.resize(i, u32::MAX);
     }
-    Ok(symbols)
+    Ok((symbols, sym_index_to_pos))
 }
 
 /// Reads each section's contents and relocations, checked against the file.
@@ -304,12 +303,13 @@ fn read_sections<'a>(
     num_symbol_records: usize,
     string_table: &'a [u8],
 ) -> Result<Vec<Section<'a>>, ReadError> {
-    let mut sections = Vec::new();
+    let mut sections = Vec::with_capacity(shdrs.len());
     for (i, record) in shdrs.iter().enumerate() {
         let sec_name = section_name(name, record, string_table)?;
         // Diagnostics name the file and the section, as mold's ELF and
-        // Mach-O readers do.
-        let label = format!("{name}({})", display(sec_name));
+        // Mach-O readers do. Format lazily so the common success path avoids
+        // millions of heap allocations across large links.
+        let label = || format!("{name}({})", display(sec_name));
 
         let size = record.size_of_raw_data.get() as usize;
         let off = record.pointer_to_raw_data.get() as usize;
@@ -325,42 +325,74 @@ fn read_sections<'a>(
                 &[][..]
             } else {
                 return Err(read_error!(
-                    label,
+                    label(),
                     "{size} bytes of data are declared with no position in the file"
                 ));
             }
         } else {
-            slice_at(&label, bytes, off, size, "the section's data")?
+            slice_at_lazy(label, bytes, off, size, "the section's data")?
         };
 
         let num_relocs = record.number_of_relocations.get() as usize;
-        if (record.characteristics.get() & IMAGE_SCN_LNK_NRELOC_OVFL) != 0 {
-            return Err(read_error!(
+        let has_ovfl =
+            (record.characteristics.get() & IMAGE_SCN_LNK_NRELOC_OVFL) != 0 && num_relocs == 0xffff;
+        let relocations = if has_ovfl {
+            // Per PE/COFF spec §4.1: when `IMAGE_SCN_LNK_NRELOC_OVFL` is set
+            // and `NumberOfRelocations == 0xffff`, the first relocation's
+            // `VirtualAddress` holds the actual 32-bit count (including that
+            // sentinel record itself), and real relocations start at index 1.
+            let roff = record.pointer_to_relocations.get() as usize;
+            let first = record_from_bytes::<Relocation>(slice_at_lazy(
                 label,
-                "the overflowed relocation count (LNK_NRELOC_OVFL) is not supported yet"
-            ));
-        }
-        let relocations = if num_relocs == 0 {
+                bytes,
+                roff,
+                size_of::<Relocation>(),
+                "the overflow relocation count record",
+            )?);
+            let total = first.virtual_address.get() as usize;
+            if total < 1 {
+                return Err(read_error!(
+                    label(),
+                    "the overflowed relocation count (LNK_NRELOC_OVFL) is zero"
+                ));
+            }
+            let table_len = total.checked_mul(size_of::<Relocation>()).ok_or_else(|| {
+                read_error!(label(), "the overflowed relocation count {total} overflows")
+            })?;
+            let all = records_from_bytes::<Relocation>(slice_at_lazy(
+                label,
+                bytes,
+                roff,
+                table_len,
+                "the relocation table",
+            )?);
+            &all[1..]
+        } else if num_relocs == 0 {
             &[][..]
         } else {
             let roff = record.pointer_to_relocations.get() as usize;
-            records_from_bytes::<Relocation>(slice_at(
-                &label,
+            records_from_bytes::<Relocation>(slice_at_lazy(
+                label,
                 bytes,
                 roff,
                 num_relocs * size_of::<Relocation>(),
                 "the relocation table",
             )?)
         };
+        let mut max_idx = 0u32;
         for reloc in relocations {
-            let idx = reloc.symbol_table_index.get() as usize;
-            if idx >= num_symbol_records {
-                return Err(read_error!(
-                    label,
-                    "the relocation at {:#x} names symbol {idx}, which the symbol table does not \
-                     have",
-                    reloc.virtual_address.get()
-                ));
+            max_idx = max_idx.max(reloc.symbol_table_index.get());
+        }
+        if !relocations.is_empty() && (max_idx as usize) >= num_symbol_records {
+            for reloc in relocations {
+                let idx = reloc.symbol_table_index.get() as usize;
+                if idx >= num_symbol_records {
+                    return Err(read_error!(
+                        label(),
+                        "the relocation at {:#x} names symbol {idx}, which the symbol table does not have",
+                        reloc.virtual_address.get()
+                    ));
+                }
             }
         }
 
@@ -440,12 +472,28 @@ fn slice_at<'a>(
     len: usize,
     what: &str,
 ) -> Result<&'a [u8], ReadError> {
+    slice_at_lazy(|| name, bytes, offset, len, what)
+}
+
+#[inline]
+fn slice_at_lazy<'a, S: AsRef<str>>(
+    name: impl FnOnce() -> S,
+    bytes: &'a [u8],
+    offset: usize,
+    len: usize,
+    what: &str,
+) -> Result<&'a [u8], ReadError> {
     let Some(end) = offset.checked_add(len) else {
-        return Err(read_error!(name, "{what} at {offset:#x} asks for a length that overflows"));
+        let label = name();
+        return Err(read_error!(
+            label.as_ref(),
+            "{what} at {offset:#x} asks for a length that overflows"
+        ));
     };
     bytes.get(offset..end).ok_or_else(|| {
+        let label = name();
         read_error!(
-            name,
+            label.as_ref(),
             "{what} at {offset:#x} runs past the end of the file: it would end at {end}, but the \
              file is {} bytes",
             bytes.len()
@@ -792,6 +840,25 @@ mod tests {
     }
 
     #[test]
+    fn machine_unknown_can_carry_a_weak_alias_without_sections() {
+        let target = symbol_record(b"_write", 0, 0, 0, IMAGE_SYM_CLASS_EXTERNAL, 0);
+        let weak = symbol_record(b"write", 0, 0, 0, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1);
+        let mut aux = weak_aux(0);
+        aux[4..8].copy_from_slice(&3u32.to_le_bytes());
+        let mut bytes = vec![0; 20];
+        bytes[..2].copy_from_slice(&IMAGE_FILE_MACHINE_UNKNOWN.to_le_bytes());
+        bytes[8..12].copy_from_slice(&20u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&3u32.to_le_bytes());
+        for record in [target, weak, aux] {
+            bytes.extend(record);
+        }
+        bytes.extend(4u32.to_le_bytes());
+        let object = parse("write.obj", &bytes).expect("architecture-neutral weak alias");
+        assert!(object.sections.is_empty());
+        assert_eq!(object.weak_externals(), [(b"write".as_slice(), b"_write".as_slice())]);
+    }
+
+    #[test]
     fn a_weak_external_names_the_symbol_it_falls_back_on() {
         // The shape `cl.exe` writes in `libcmt.lib`: the weak external is
         // undefined here, and its auxiliary record points at a symbol this
@@ -805,14 +872,18 @@ mod tests {
 
     #[test]
     fn a_weak_external_with_nothing_behind_it_names_no_alternate() {
-        // `clang` writes a record with no section in it, and both `link.exe`
-        // and `lld-link` leave the name unresolved when nothing defines it,
-        // so nothing is offered here either.
+        // Clang's absolute zero default is a constant alternate.
         let marker =
             symbol_record(b"defult", 0, IMAGE_SYM_ABSOLUTE, 0, IMAGE_SYM_CLASS_EXTERNAL, 0);
         let weak = symbol_record(b"wanted", 0, 0, 0x20, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1);
         let bytes = with_symbols(&[marker, weak, weak_aux(0)]);
         let object = parse("weak2.obj", &bytes).expect("a weak external with a marker");
+        assert_eq!(object.weak_externals(), [(b"wanted".as_slice(), b"defult".as_slice())]);
+
+        let debug = symbol_record(b"debug", 0, IMAGE_SYM_DEBUG, 0, IMAGE_SYM_CLASS_EXTERNAL, 0);
+        let weak = symbol_record(b"wanted", 0, 0, 0x20, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1);
+        let bytes = with_symbols(&[debug, weak, weak_aux(0)]);
+        let object = parse("weak-debug.obj", &bytes).expect("a weak external with a debug target");
         assert!(object.weak_externals().is_empty());
 
         // An index past the end of the table, and a record that promised an
@@ -895,5 +966,68 @@ mod tests {
         let named = file.sections.iter().find(|s| s.name.starts_with(b".text$."));
         assert_eq!(named.map(|s| s.name), Some(b".text$.a_long_name".as_slice()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overflowed_relocation_count_is_read() {
+        // Synthesize a minimal COFF object with IMAGE_SCN_LNK_NRELOC_OVFL and
+        // NumberOfRelocations == 0xffff where the first relocation holds total
+        // count 3 (1 sentinel + 2 real relocations).
+        let mut buf = Vec::new();
+        // FileHeader (20 B): AMD64, 1 section, symtab after relocs, 1 symbol.
+        let shdr_off = 20usize;
+        let data_off = shdr_off + 40;
+        let reloc_off = data_off + 8;
+        let sym_off = reloc_off + 3 * 10;
+        buf.extend_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&(sym_off as u32).to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        // SectionHeader (40 B): `.text`, 8 bytes data, 0xffff relocs + OVFL bit.
+        let mut name = [0u8; 8];
+        name[..5].copy_from_slice(b".text");
+        buf.extend_from_slice(&name);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // virtual_size
+        buf.extend_from_slice(&0u32.to_le_bytes()); // virtual_address
+        buf.extend_from_slice(&8u32.to_le_bytes()); // size_of_raw_data
+        buf.extend_from_slice(&(data_off as u32).to_le_bytes());
+        buf.extend_from_slice(&(reloc_off as u32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // linenumbers
+        buf.extend_from_slice(&0xffffu16.to_le_bytes()); // number_of_relocations
+        buf.extend_from_slice(&0u16.to_le_bytes()); // number_of_linenumbers
+        let chars = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_LNK_NRELOC_OVFL;
+        buf.extend_from_slice(&chars.to_le_bytes());
+
+        // Section bytes (8 B)
+        buf.extend_from_slice(&[0x90; 8]);
+
+        // Relocations: sentinel (count=3), then 2 real relocations at VA 0 and 4.
+        for (va, sym, kind) in
+            [(3u32, 0u32, 0u16), (0, 0, IMAGE_REL_AMD64_REL32), (4, 0, IMAGE_REL_AMD64_REL32)]
+        {
+            buf.extend_from_slice(&va.to_le_bytes());
+            buf.extend_from_slice(&sym.to_le_bytes());
+            buf.extend_from_slice(&kind.to_le_bytes());
+        }
+
+        // 1 symbol (`foo`, section 1, external) + 4-byte empty string table.
+        let mut sname = [0u8; 8];
+        sname[..3].copy_from_slice(b"foo");
+        buf.extend_from_slice(&sname);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&1i16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.push(IMAGE_SYM_CLASS_EXTERNAL);
+        buf.push(0);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+
+        let obj = parse("ovfl.obj", &buf).expect("LNK_NRELOC_OVFL object must parse");
+        assert_eq!(obj.sections[0].relocations.len(), 2);
+        assert_eq!(obj.sections[0].relocations[0].virtual_address.get(), 0);
+        assert_eq!(obj.sections[0].relocations[1].virtual_address.get(), 4);
     }
 }

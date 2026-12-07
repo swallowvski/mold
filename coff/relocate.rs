@@ -16,6 +16,10 @@
 use std::fmt;
 
 use crate::coff::*;
+pub use crate::consts::{
+    IMAGE_REL_AMD64_ADDR32, IMAGE_REL_AMD64_ADDR32NB, IMAGE_REL_AMD64_ADDR64,
+    IMAGE_REL_AMD64_SECREL, IMAGE_REL_AMD64_SECTION,
+};
 use crate::writer::OutputSection;
 
 /// A place to patch: an output section, an offset inside it, and the type
@@ -42,9 +46,12 @@ pub struct Target {
 /// the first section, so no section contains it.
 pub const ABSOLUTE: usize = usize::MAX;
 
+/// A raw constant that does not move with the image.
+pub const CONSTANT: usize = usize::MAX - 1;
+
 /// The RVA a target names.
 fn target_rva(sections: &[OutputSection], target: &Target) -> Option<u32> {
-    if target.section == ABSOLUTE {
+    if target.section == ABSOLUTE || target.section == CONSTANT {
         return Some(target.offset);
     }
     sections.get(target.section).map(|section| section.rva.wrapping_add(target.offset))
@@ -73,7 +80,7 @@ macro_rules! relocate_error {
 /// `REL32` measures from the next byte; `REL32_n` measures from the byte
 /// `n` further on, which is how an instruction whose operand sits inside it
 /// refers to its target.
-fn relative_bias(kind: u16) -> Option<i64> {
+pub fn relative_bias(kind: u16) -> Option<i64> {
     match kind {
         IMAGE_REL_AMD64_REL32 => Some(0),
         IMAGE_REL_AMD64_REL32_1 => Some(1),
@@ -131,16 +138,31 @@ pub fn base_reloc_type(kind: u16) -> Option<u16> {
 pub fn base_relocations(sites: &[(u32, u16)]) -> Vec<u8> {
     let mut sorted: Vec<(u32, u16)> = sites.to_vec();
     sorted.sort_unstable();
-    let mut out = Vec::new();
+    base_relocations_from_sorted(&sorted)
+}
+
+/// Builds the body of a `.reloc` section from `(rva, kind)` pairs that are
+/// already sorted in ascending order. Avoids copying/re-sorting the input and
+/// writes blocks directly into a single output buffer without per-page
+/// intermediate allocations.
+pub fn base_relocations_from_sorted(sorted: &[(u32, u16)]) -> Vec<u8> {
+    if sorted.is_empty() {
+        return Vec::new();
+    }
+    // Estimate: 2 bytes per entry plus an 8-byte header per page (roughly
+    // 1 header per 8 entries on typical images).
+    let mut out = Vec::with_capacity(sorted.len() * 2 + (sorted.len() / 4).max(16));
     let mut index = 0;
     while index < sorted.len() {
         let page = sorted[index].0 & !0xfff;
-        let mut block = Vec::new();
+        let header_pos = out.len();
+        out.extend_from_slice(&page.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
         let mut count = 0u32;
         while index < sorted.len() && (sorted[index].0 & !0xfff) == page {
             let offset = sorted[index].0 & 0xfff;
             let entry = ((u32::from(sorted[index].1) << 12) | offset) as u16;
-            block.extend_from_slice(&entry.to_le_bytes());
+            out.extend_from_slice(&entry.to_le_bytes());
             count += 2;
             index += 1;
         }
@@ -148,29 +170,25 @@ pub fn base_relocations(sites: &[(u32, u16)]) -> Vec<u8> {
         // four bytes: the loader reads the entries as pairs of bytes and the
         // `ABSOLUTE` type means "skip this one".
         if !count.is_multiple_of(4) {
-            block.extend_from_slice(&IMAGE_REL_BASED_ABSOLUTE.to_le_bytes());
+            out.extend_from_slice(&IMAGE_REL_BASED_ABSOLUTE.to_le_bytes());
             count += 2;
         }
-        let header = [page, count + 8];
-        for word in header {
-            out.extend_from_slice(&word.to_le_bytes());
-        }
-        out.extend_from_slice(&block);
+        let block_len = count + 8;
+        out[header_pos + 4..header_pos + 8].copy_from_slice(&block_len.to_le_bytes());
     }
     out
 }
 
 /// True when a reference of this type can be answered by a jump through the
-/// import address table. That is every relative type, and also `ADDR32NB`,
-/// which holds a relative virtual address: an x64 unwind record names its
-/// handler this way, and the handler of a C `__try` lives in a DLL. Measured
-/// against `lld-link`, a reference like that gets a thunk (the CRT's
-/// `__C_specific_handler` reaches `VCRUNTIME140.dll` that way), while an
-/// absolute 64-bit or 32-bit field to an imported function is refused by both
-/// linkers -- a 64-bit field would need a base relocation, and `link.exe`
-/// asks for `__imp_` there instead.
+/// import address table. Relative branches, RVAs (including unwind handlers),
+/// and absolute function pointers all name the thunk. Absolute pointers also
+/// need a base relocation when the output can be rebased.
 pub fn is_thunkable(kind: u16) -> bool {
-    is_relative(kind) || kind == IMAGE_REL_AMD64_ADDR32NB
+    is_relative(kind)
+        || matches!(
+            kind,
+            IMAGE_REL_AMD64_ADDR32NB | IMAGE_REL_AMD64_ADDR64 | IMAGE_REL_AMD64_ADDR32
+        )
 }
 
 /// True for the types this backend applies. A caller that knows the file and
@@ -184,6 +202,20 @@ pub fn is_supported(kind: u16) -> bool {
             IMAGE_REL_AMD64_ADDR32NB | IMAGE_REL_AMD64_ADDR64 | IMAGE_REL_AMD64_ADDR32
         )
         || matches!(kind, IMAGE_REL_AMD64_SECREL | IMAGE_REL_AMD64_SECTION)
+}
+
+/// Clears an unresolved reference, including any addend in its field.
+pub fn zero_field(sections: &mut [OutputSection], site: &Site) -> Result<(), RelocateError> {
+    let width = match site.kind {
+        IMAGE_REL_AMD64_ADDR64 => 8,
+        IMAGE_REL_AMD64_SECTION => 2,
+        IMAGE_REL_AMD64_ADDR32NB | IMAGE_REL_AMD64_ADDR32 | IMAGE_REL_AMD64_SECREL => 4,
+        kind if is_relative(kind) => 4,
+        kind => return Err(relocate_error!("unsupported relocation type {kind:#x}")),
+    };
+    let from = field_at(sections, site, width)?;
+    sections[site.section].contents[from..from + width].fill(0);
+    Ok(())
 }
 
 /// The name the format gives a relocation type, so a message can say what is
@@ -210,6 +242,206 @@ pub fn type_name(kind: u16) -> Option<&'static str> {
         IMAGE_REL_AMD64_SSPAN32 => "SSPAN32",
         _ => return None,
     })
+}
+
+/// Width in bytes of the field written by a supported relocation kind, or `None`
+/// for an unsupported kind.
+pub fn field_width(kind: u16) -> Option<usize> {
+    if relative_bias(kind).is_some() {
+        return Some(size_of::<u32>());
+    }
+    match kind {
+        IMAGE_REL_AMD64_ADDR32NB | IMAGE_REL_AMD64_SECREL | IMAGE_REL_AMD64_ADDR32 => {
+            Some(size_of::<u32>())
+        }
+        IMAGE_REL_AMD64_SECTION => Some(size_of::<u16>()),
+        IMAGE_REL_AMD64_ADDR64 => Some(size_of::<u64>()),
+        _ => None,
+    }
+}
+
+/// Applies a relocation using a slice of the output section's raw bytes.
+pub fn apply_in_section_slice(
+    sec_buf: &mut [u8],
+    sec_name: &[u8],
+    section_rvas: &[u32],
+    site: &Site,
+    target: &Target,
+    image_base: u64,
+) -> Result<(), RelocateError> {
+    let (from, _) = slice_field(sec_buf, sec_name, site)?;
+    apply_one_in_slice(sec_buf, from, site, target, section_rvas, sec_name, image_base)
+}
+
+/// Clears an unresolved relocation in an output section's raw bytes.
+pub fn zero_field_in_slice(
+    sec_buf: &mut [u8],
+    sec_name: &[u8],
+    site: &Site,
+) -> Result<(), RelocateError> {
+    let (from, width) = slice_field(sec_buf, sec_name, site)?;
+    sec_buf[from..from + width].fill(0);
+    Ok(())
+}
+
+fn slice_field(
+    sec_buf: &[u8],
+    sec_name: &[u8],
+    site: &Site,
+) -> Result<(usize, usize), RelocateError> {
+    let kind = site.kind;
+    let width = field_width(kind)
+        .ok_or_else(|| relocate_error!("unsupported relocation type {kind:#x}"))?;
+    let from = site.offset as usize;
+    if from.checked_add(width).is_none_or(|end| end > sec_buf.len()) {
+        return Err(relocate_error!(
+            "the relocation field at {:#x} of section {} runs past its {} bytes",
+            site.offset,
+            String::from_utf8_lossy(sec_name),
+            sec_buf.len()
+        ));
+    }
+    Ok((from, width))
+}
+
+/// Applies one relocation directly into a disjoint byte slice representing
+/// `sections[site.section].contents[base .. base + slice.len()]`.
+///
+/// The caller must guarantee `site.section < section_rvas.len()` and
+/// `local_offset + field_width(site.kind) <= slice.len()`. All reads of section
+/// metadata use the immutable `section_rvas` table so callers can patch
+/// disjoint input-section slices concurrently without aliasing `OutputSection`.
+pub fn apply_one_in_slice(
+    slice: &mut [u8],
+    local_offset: usize,
+    site: &Site,
+    target: &Target,
+    section_rvas: &[u32],
+    site_section_name: &[u8],
+    image_base: u64,
+) -> Result<(), RelocateError> {
+    let target_rva = |t: &Target| -> Option<u32> {
+        if t.section == ABSOLUTE || t.section == CONSTANT {
+            return Some(t.offset);
+        }
+        section_rvas.get(t.section).map(|&rva| rva.wrapping_add(t.offset))
+    };
+
+    if let Some(bias) = relative_bias(site.kind) {
+        let field = &mut slice[local_offset..local_offset + size_of::<u32>()];
+        let addend = i32::from_le_bytes(field.try_into().unwrap()) as i64;
+        let field_end =
+            section_rvas[site.section] as i64 + site.offset as i64 + size_of::<u32>() as i64;
+        let Some(trva) = target_rva(target).map(i64::from) else {
+            return Err(relocate_error!(
+                "a relocation names section {}, which the image does not have",
+                target.section
+            ));
+        };
+        let displacement = trva - (field_end + bias) + addend;
+        let Ok(displacement) = i32::try_from(displacement) else {
+            return Err(relocate_error!(
+                "the distance from {field_end:#x} to {trva:#x} does not fit a 32-bit \
+                 relative reference ({displacement}); a call that far needs a thunk"
+            ));
+        };
+        field.copy_from_slice(&displacement.to_le_bytes());
+        return Ok(());
+    }
+
+    match site.kind {
+        IMAGE_REL_AMD64_ADDR32NB => {
+            let field = &mut slice[local_offset..local_offset + size_of::<u32>()];
+            let addend = u32::from_le_bytes(field.try_into().unwrap());
+            let Some(address) = target_rva(target) else {
+                return Err(relocate_error!(
+                    "a relocation names section {}, which the image does not have",
+                    target.section
+                ));
+            };
+            field.copy_from_slice(&address.wrapping_add(addend).to_le_bytes());
+            Ok(())
+        }
+        IMAGE_REL_AMD64_SECREL => {
+            if target.section == ABSOLUTE || target.section == CONSTANT {
+                return Err(relocate_error!(
+                    "a SECREL field at {:#x} of section {} names a target that is in no section, \
+                     so it has no offset within one",
+                    site.offset,
+                    String::from_utf8_lossy(site_section_name)
+                ));
+            }
+            let field = &mut slice[local_offset..local_offset + size_of::<u32>()];
+            let addend = i32::from_le_bytes(field.try_into().unwrap()) as i64;
+            let value = (target.offset as i64 + addend) as u32;
+            field.copy_from_slice(&value.to_le_bytes());
+            Ok(())
+        }
+        IMAGE_REL_AMD64_SECTION => {
+            if target.section == ABSOLUTE || target.section == CONSTANT {
+                return Err(relocate_error!(
+                    "a SECTION field at {:#x} of section {} names a target that is in no section, \
+                     so there is no number to write",
+                    site.offset,
+                    String::from_utf8_lossy(site_section_name)
+                ));
+            }
+            let Some(index) = target.section.checked_add(1) else {
+                return Err(relocate_error!(
+                    "a SECTION field at {:#x} of section {} names a section that cannot be numbered",
+                    site.offset,
+                    String::from_utf8_lossy(site_section_name)
+                ));
+            };
+            let Ok(number) = u16::try_from(index) else {
+                return Err(relocate_error!(
+                    "the image has {} sections, past what a 16-bit section number can name",
+                    section_rvas.len()
+                ));
+            };
+            let field = &mut slice[local_offset..local_offset + size_of::<u16>()];
+            let addend = i16::from_le_bytes(field.try_into().unwrap()) as i64;
+            let value = (i64::from(number) + addend) as u16;
+            field.copy_from_slice(&value.to_le_bytes());
+            Ok(())
+        }
+        IMAGE_REL_AMD64_ADDR64 | IMAGE_REL_AMD64_ADDR32 => {
+            let width = if site.kind == IMAGE_REL_AMD64_ADDR64 { 8 } else { 4 };
+            let Some(rva) = target_rva(target) else {
+                return Err(relocate_error!(
+                    "a relocation names section {}, which the image does not have",
+                    target.section
+                ));
+            };
+            let field = &mut slice[local_offset..local_offset + width];
+            let addend = if width == 8 {
+                i64::from_le_bytes(field.try_into().unwrap())
+            } else {
+                i32::from_le_bytes(field.try_into().unwrap()) as i64
+            };
+            let address = if target.section == CONSTANT {
+                u64::from(target.offset).wrapping_add(addend as u64)
+            } else {
+                image_base.wrapping_add(rva as u64).wrapping_add(addend as u64)
+            };
+            if width == 8 {
+                field.copy_from_slice(&address.to_le_bytes());
+            } else {
+                let Ok(fits) = u32::try_from(address) else {
+                    return Err(relocate_error!(
+                        "the address {address:#x} does not fit a 32-bit absolute field: an \
+                         IMAGE_REL_AMD64_ADDR32 needs an image base below 4 GiB"
+                    ));
+                };
+                field.copy_from_slice(&fits.to_le_bytes());
+            }
+            Ok(())
+        }
+        other => Err(relocate_error!(
+            "the relocation type {other:#x} is not applied yet: the section-relative types \
+             for unwind and debug info come in stage 2"
+        )),
+    }
 }
 
 /// Patches every site with the distance to its target, or with the address it
@@ -350,7 +582,7 @@ fn apply_secrel(
     site: &Site,
     target: &Target,
 ) -> Result<(), RelocateError> {
-    if target.section == ABSOLUTE {
+    if target.section == ABSOLUTE || target.section == CONSTANT {
         return Err(relocate_error!(
             "a SECREL field at {:#x} of section {} names a target that is in no section, \
              so it has no offset within one",
@@ -380,7 +612,7 @@ fn apply_secidx(
     site: &Site,
     target: &Target,
 ) -> Result<(), RelocateError> {
-    if target.section == ABSOLUTE {
+    if target.section == ABSOLUTE || target.section == CONSTANT {
         return Err(relocate_error!(
             "a SECTION field at {:#x} of section {} names a target that is in no section, \
              so there is no number to write",
@@ -487,7 +719,11 @@ fn apply_absolute(
     } else {
         i32::from_le_bytes(field.try_into().unwrap()) as i64
     };
-    let address = image_base.wrapping_add(rva as u64).wrapping_add(addend as u64);
+    let address = if target.section == CONSTANT {
+        u64::from(target.offset).wrapping_add(addend as u64)
+    } else {
+        image_base.wrapping_add(rva as u64).wrapping_add(addend as u64)
+    };
 
     let out = &mut sections[site.section].contents[from..from + width];
     if width == 8 {
@@ -509,6 +745,27 @@ mod tests {
     use super::*;
     /// The base the tests patch against: the default preferred address, so a
     /// test can write out what the format says an absolute field holds.
+    #[test]
+    fn absolute_constants_do_not_include_the_image_base() {
+        let mut sections = [code(vec![0; 16])];
+        apply_at(
+            &mut sections,
+            &[
+                (
+                    Site { section: 0, offset: 0, kind: IMAGE_REL_AMD64_ADDR64 },
+                    Target { section: CONSTANT, offset: 42 },
+                ),
+                (
+                    Site { section: 0, offset: 8, kind: IMAGE_REL_AMD64_ADDR64 },
+                    Target { section: ABSOLUTE, offset: 42 },
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(&sections[0].contents[..8], &42u64.to_le_bytes());
+        assert_eq!(&sections[0].contents[8..], &(TEST_BASE + 42).to_le_bytes());
+    }
+
     const TEST_BASE: u64 = 0x1_4000_0000;
 
     fn apply_at(
@@ -520,12 +777,55 @@ mod tests {
 
     fn code(bytes: Vec<u8>) -> OutputSection {
         OutputSection {
+            deferred_len: 0,
             name: b".text".to_vec(),
             characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
             contents: bytes,
             virtual_extra: 0,
             rva: 0x1000,
             file_offset: 0x200,
+        }
+    }
+
+    #[test]
+    fn zero_fields_clear_addends_and_check_bounds() {
+        for (kind, width) in [
+            (IMAGE_REL_AMD64_ADDR64, 8),
+            (IMAGE_REL_AMD64_SECTION, 2),
+            (IMAGE_REL_AMD64_ADDR32NB, 4),
+            (IMAGE_REL_AMD64_ADDR32, 4),
+            (IMAGE_REL_AMD64_SECREL, 4),
+            (IMAGE_REL_AMD64_REL32, 4),
+            (IMAGE_REL_AMD64_REL32_1, 4),
+            (IMAGE_REL_AMD64_REL32_2, 4),
+            (IMAGE_REL_AMD64_REL32_3, 4),
+            (IMAGE_REL_AMD64_REL32_4, 4),
+            (IMAGE_REL_AMD64_REL32_5, 4),
+        ] {
+            let mut sections = [code(vec![0xff; width + 2])];
+            let site = Site { section: 0, offset: 1, kind };
+            zero_field(&mut sections, &site).unwrap();
+            assert_eq!(&sections[0].contents[1..1 + width], vec![0; width]);
+            assert_eq!(sections[0].contents[0], 0xff);
+            assert_eq!(sections[0].contents[width + 1], 0xff);
+            assert!(zero_field(&mut sections, &Site { offset: 3, ..site }).is_err());
+            assert!(zero_field(&mut sections, &Site { section: 1, ..site }).is_err());
+            assert!(zero_field(&mut sections, &Site { kind: 0xffff, ..site }).is_err());
+        }
+    }
+
+    #[test]
+    fn a_type_outside_the_table_has_no_name() {
+        // Every type the AMD64 table holds (0x00 through 0x10 in the
+        // specification) has a name a message can use, and every number
+        // outside it has none: that absence is the line between a type still
+        // to be applied and an object that cannot be right (`COFF-TEST
+        // abs-error.sh`).
+        for kind in 0x00..=0x10u16 {
+            assert!(type_name(kind).is_some(), "the table holds {kind:#x}");
+        }
+        for kind in [0x11, 0x13, 0x14, 0xFF, 0xFFFF] {
+            assert!(type_name(kind).is_none(), "{kind:#x} is not in the table");
         }
     }
 
@@ -593,19 +893,15 @@ mod tests {
     }
 
     #[test]
-    fn an_unwind_handler_reference_can_be_answered_by_a_thunk() {
-        // Measured against the CRT: `msvcrt.lib(exe_main.obj)` names
-        // `__C_specific_handler` from a `.pdata`-style record with an
-        // `ADDR32NB`, and `lld-link` answers it with a thunk into
-        // `VCRUNTIME140.dll`. A relative reference is the same case, and an
-        // absolute field is not: `lld-link` refuses `ADDR64` and `ADDR32` to
-        // an imported function and asks for the `__imp_` spelling there, and
-        // so do we.
+    fn function_references_can_be_answered_by_a_thunk() {
         assert!(is_thunkable(IMAGE_REL_AMD64_REL32));
         assert!(is_thunkable(IMAGE_REL_AMD64_REL32_1));
         assert!(is_thunkable(IMAGE_REL_AMD64_ADDR32NB));
-        assert!(!is_thunkable(IMAGE_REL_AMD64_ADDR64));
-        assert!(!is_thunkable(IMAGE_REL_AMD64_ADDR32));
+        assert!(is_thunkable(IMAGE_REL_AMD64_ADDR64));
+        assert!(is_thunkable(IMAGE_REL_AMD64_ADDR32));
+        assert!(!is_thunkable(IMAGE_REL_AMD64_SECREL));
+        assert!(!is_thunkable(IMAGE_REL_AMD64_SECTION));
+        assert!(!is_thunkable(IMAGE_REL_AMD64_ABSOLUTE));
         // Being thunkable says nothing about whether the field can be
         // written: that stays a separate question.
         assert!(is_supported(IMAGE_REL_AMD64_ADDR32NB));
@@ -838,6 +1134,7 @@ mod tests {
         let mut sections = vec![
             code(vec![0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3]),
             OutputSection {
+                deferred_len: 0,
                 name: b".rdata".to_vec(),
                 characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
                 contents: vec![0x00, 0x00, 0x00, 0x00],

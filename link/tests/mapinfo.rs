@@ -114,6 +114,49 @@ fn by_object(map: &Path) -> BTreeMap<String, Tally> {
 }
 
 #[test]
+fn a_folded_name_shows_up_at_its_survivor() {
+    let Some(tools) = tools() else {
+        eprintln!("skipped: no COFF assembler found (set MOLD_COFF_CLANG to clang)");
+        return;
+    };
+    let Some(work) = work(&tools, "icf") else {
+        eprintln!("skipped: the ICF fixtures could not be assembled");
+        return;
+    };
+    let (entry, a, b) = (work.object("entry"), work.object("a"), work.object("b"));
+    let inputs: Vec<&Path> = vec![entry.as_path(), a.as_path(), b.as_path()];
+    let out = work.dir.join("folded.exe");
+    link_ours_optioned(&work, &out, &["/OPT:ICF", "/MAP"], &inputs);
+    let text = std::fs::read_to_string(work.dir.join("folded.map")).expect("the map");
+
+    // The address column of the public line that names `needle`, if any.
+    let address_of = |needle: &str| -> Option<String> {
+        text.lines()
+            .find(|line| is_public(line) && line.contains(needle))
+            .map(|line| line.split_whitespace().next().unwrap_or_default().to_owned())
+    };
+    let twin = address_of("?twin@@YAHXZ").expect("the map lost the surviving twin");
+    let mirror =
+        address_of("?mirror@@YAHXZ").expect("the map does not name the copy that folded away");
+    assert_eq!(twin, mirror, "lld lists both names at one address; ours does not:\n{text}");
+
+    // The folded line names the losing object, the way lld's does (its own
+    // map measured in 段階MAP-FOLD: `?mirror@@YAHXZ … b.obj`).
+    let folded_line =
+        text.lines().find(|line| is_public(line) && line.contains("?mirror")).unwrap();
+    let origin = origin_of(folded_line).expect("the folded line names no object");
+    assert_eq!(leaf(&origin).as_deref(), Some("b.obj"), "the folded line names {origin}");
+
+    // Survivor first: the order lld's map shows at the shared address.
+    let first = text
+        .lines()
+        .filter(|line| is_public(line) && (line.contains("?mirror") || line.contains("?twin")))
+        .next()
+        .unwrap();
+    assert!(first.contains("?twin"), "lld lists the survivor before the folded name:\n{text}");
+}
+
+#[test]
 fn the_map_names_the_inputs_the_image_is_made_of() {
     let Some(tools) = tools() else {
         eprintln!("skipped: no COFF assembler found (set MOLD_COFF_CLANG to clang)");

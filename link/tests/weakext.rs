@@ -43,9 +43,8 @@ fn a_weak_reference_is_answered_by_a_real_definition() {
 }
 
 /// The same shape with nothing to answer it. Both `link.exe` and `lld-link`
-/// produce an image whose call goes to RVA 0, which crashes when run; a link
-/// that reports the name is the answer here, so this checks the message
-/// rather than agreeing with a broken image.
+/// produce an image with an unconditional call to the zero default. Check
+/// link compatibility without executing that call.
 #[test]
 fn a_weak_reference_with_no_answer_is_named() {
     let Some(tools) = tools() else {
@@ -58,9 +57,110 @@ fn a_weak_reference_with_no_answer_is_named() {
     };
 
     let out = work.dir.join("weaknone.exe");
-    let text = link_ours_failing(&work, &out, &[&work.object("entry"), &work.object("weakref")]);
-    assert!(text.contains("wanted"), "the message was: {text}");
-    assert!(!out.exists(), "a failed link left an output file behind");
+    let inputs: [&std::path::Path; 2] = [&work.object("entry"), &work.object("weakref")];
+    link_ours(&work, &out, &inputs);
+    assert!(out.is_file());
+    let reference = work.dir.join("weaknone-ref.exe");
+    if link_reference(&tools, &work, &reference, &inputs) {
+        assert!(reference.is_file());
+    }
+}
+
+#[test]
+fn an_undefined_weak_pointer_resolves_to_null_without_base_reloc() {
+    let Some(tools) = tools() else {
+        eprintln!("skipped: no COFF assembler found");
+        return;
+    };
+    let Some(work) = work(&tools, "weakext") else {
+        panic!("the weak-external fixtures could not be assembled");
+    };
+    for (name, source) in [
+        (
+            "entry_weak",
+            r#"
+.weak opt_hook
+.section .rdata$.refptr.opt_hook,"dr"
+.p2align 3
+hook_pointer:
+    .quad opt_hook
+.text
+.globl entry
+entry:
+    subq $40, %rsp
+    movq hook_pointer(%rip), %rax
+    testq %rax, %rax
+    jnz call_hook
+    movl $42, %eax
+    addq $40, %rsp
+    ret
+call_hook:
+    callq *%rax
+    addq $40, %rsp
+    ret
+"#,
+        ),
+        ("strong_hook", ".text\n.globl opt_hook\nopt_hook:\n    movl $43, %eax\n    ret\n"),
+    ] {
+        let source_path = work.dir.join(format!("{name}.s"));
+        let object_path = work.dir.join(format!("{name}.obj"));
+        fs::write(&source_path, source).expect("write assembly");
+        let (code, text) = run(
+            &tools.clang,
+            &[
+                "--target=x86_64-pc-windows-msvc",
+                "-c",
+                source_path.to_str().unwrap(),
+                "-o",
+                object_path.to_str().unwrap(),
+            ],
+            &work.dir.join(format!("{name}-assembly.log")),
+        );
+        assert_eq!(code, Some(0), "assembly failed: {text}");
+    }
+    let entry = work.dir.join("entry_weak.obj");
+    let strong = work.dir.join("strong_hook.obj");
+    for (name, inputs, expected) in [
+        ("undefined", vec![entry.as_path()], 42),
+        ("defined", vec![entry.as_path(), strong.as_path()], 43),
+    ] {
+        let out = work.dir.join(format!("{name}.exe"));
+        link_ours_optioned(&work, &out, &["/FIXED:NO"], &inputs);
+        assert_eq!(run_image(&out), Some(expected));
+        if expected == 42 {
+            let (loaded, bytes) = load(&out);
+            let pointer_rva = loaded.sections.iter().find(|s| s.0 == b".rdata").unwrap().1;
+            let pointer_offset = loaded.offset_of(pointer_rva).unwrap();
+            assert_eq!(&bytes[pointer_offset..pointer_offset + 8], &[0; 8]);
+            if let Some(&(_, rva, size)) = loaded
+                .directories
+                .iter()
+                .find(|d| d.0 == mold_coff::coff::IMAGE_DIRECTORY_ENTRY_BASERELOC)
+            {
+                let start = loaded.offset_of(rva).expect("base relocation directory is mapped");
+                let end = start + size as usize;
+                let mut at = start;
+                while at < end {
+                    assert!(at + 8 <= end, "truncated base relocation block");
+                    let page = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+                    let size =
+                        u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+                    assert!(size >= 8 && size.is_multiple_of(2) && at + size <= end);
+                    for entry in bytes[at + 8..at + size].as_chunks::<2>().0 {
+                        let entry = u16::from_le_bytes(*entry);
+                        if entry >> 12 != 0 {
+                            assert_ne!(page + u32::from(entry & 0xfff), pointer_rva);
+                        }
+                    }
+                    at += size;
+                }
+            }
+        }
+        let reference = work.dir.join(format!("{name}-ref.exe"));
+        if link_reference_optioned(&tools, &work, &reference, &["/FIXED:NO"], &inputs) {
+            assert_eq!(run_image(&reference), Some(expected));
+        }
+    }
 }
 
 /// `cl.exe`'s spelling, which is what `libcmt.lib` uses: the auxiliary

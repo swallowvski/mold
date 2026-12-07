@@ -1,32 +1,44 @@
-//! The COFF/PE linker backend: it links AMD64 COFF objects into PE32+
-//! images, the format Windows runs.
+//! A PE/COFF linker for Windows AMD64 executables and DLLs.
 //!
-//! It stands beside `elf/` and `macho/` and shares `common/`, which holds
-//! the machinery that makes mold fast and that knows nothing about object
-//! file formats: memory-mapped inputs, the parallel job runner, the striped
-//! concurrent map, the output-file writer and the diagnostics. What is
-//! specific to PE/COFF -- reading object records, resolving external
-//! symbols across objects, laying out sections into RVA space, applying
-//! relocations, and writing the image -- lives here.
-//!
-//! Stage 1 covered a link `lld-link` can be checked against: plain AMD64
-//! COFF objects, `.text` sections, cross-object external symbols and
-//! `IMAGE_REL_AMD64_REL32`, and a console PE32+ executable at a fixed base.
-//! Stage 2 adds the inputs a Windows build really names: `.lib` files, which
-//! are archives (`archive.rs`), the import libraries among them and the
-//! import address table they imply (`import.rs`), the default libraries an
-//! object or an archive asks for by name, and COMDAT groups, where several
-//! objects carry a copy of the same thing and one is kept (`comdat.rs`).
-//! What is still to come -- weak externals and `/ALTERNATENAME`, x64 unwind
-//! output, base relocations and PDB -- is parsed enough to ignore it without
-//! rejecting it, or refused by name.
+//! [`driver`] runs the link. `cmdline` parses options, `input_files` and
+//! `archive_selection` load COFF objects and library members, and `symbols`
+//! resolves names. `layout` places sections, and `passes` applies relocations.
+//! `writer`, `implib`, and `debug` prepare the PE image, import library, and PDB.
+//! On Windows, `daemon` handles persistent link requests. The backend shares
+//! diagnostics and other format-independent code through `mold-common`.
 
 pub mod archive;
+pub(crate) mod archive_selection;
+pub(crate) mod cache;
+pub(crate) mod cmdline;
 pub mod coff;
 pub mod comdat;
 mod consts;
+pub(crate) mod context;
+#[cfg(windows)]
+pub(crate) mod daemon;
+pub(crate) mod debug;
+pub(crate) mod directives;
+pub mod driver;
+pub(crate) mod exports;
+pub(crate) mod file_io;
+pub(crate) mod fork_exit;
+pub(crate) mod gc_sections;
+pub(crate) mod guard;
+pub(crate) mod hash;
+pub(crate) mod icf;
+pub mod implib;
 pub mod import;
+pub(crate) mod import_tables;
+pub(crate) mod incremental;
+pub(crate) mod input_files;
+pub(crate) mod layout;
+pub(crate) mod mapfile;
+pub(crate) mod parallel;
+pub(crate) mod passes;
 pub mod pdb;
 pub mod reader;
 pub mod relocate;
+pub mod resource;
+pub(crate) mod symbols;
 pub mod writer;

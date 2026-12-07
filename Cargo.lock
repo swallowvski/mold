@@ -297,6 +297,10 @@ version = "3.0.0"
 dependencies = [
  "blake3",
  "mold-common",
+ "portable-atomic",
+ "rayon",
+ "xxhash-rust",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -482,7 +486,7 @@ name = "mold-link"
 version = "3.0.0"
 dependencies = [
  "mold-coff",
- "mold-common",
+ "mold-mimalloc",
 ]
 
 [[package]]
