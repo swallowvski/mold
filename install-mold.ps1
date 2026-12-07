@@ -3,14 +3,19 @@
 .SYNOPSIS
     Installs mold-link.exe after `cargo build --release` on Windows.
 .DESCRIPTION
-    Windows counterpart to install-mold.sh. Copies the built mold-link.exe
-    and LICENSE into <Prefix>\bin and <Prefix>\LICENSE.
+    Windows counterpart to install-mold.sh. Installs mold-link.exe into
+    <Prefix>\bin and LICENSE into <Prefix>\share\doc\mold\LICENSE.
+
+    By default, <Prefix> is $env:CARGO_HOME (or $env:USERPROFILE\.cargo),
+    so mold-link.exe lands in a bin directory that is already on PATH
+    without modifying the registry or restarting your shell.
 
     Pass -CreateLldLinkAlias to also install an lld-link.exe hard link
     (falling back to a copy on filesystems without hard-link support) in
     <Prefix>\bin for drop-in lld-link replacement.
 
-    Pass -AddToPath to add <Prefix>\bin to the current user's PATH.
+    Pass -AddToPath when using a custom -Prefix whose bin directory is not
+    yet on the current user's PATH.
 .EXAMPLE
     pwsh -File install-mold.ps1
 .EXAMPLE
@@ -18,7 +23,12 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Prefix = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\mold' } else { 'C:\Program Files\mold' }),
+    [string]$Prefix = $(
+        if ($env:CARGO_HOME) { $env:CARGO_HOME }
+        elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.cargo' }
+        elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\mold' }
+        else { 'C:\Program Files\mold' }
+    ),
     [string]$Profile = 'release',
     [switch]$CreateLldLinkAlias,
     [switch]$AddToPath
@@ -39,13 +49,14 @@ if (-not (Test-Path -LiteralPath $exeSrc -PathType Leaf)) {
 }
 
 $binDir = Join-Path $Prefix 'bin'
-New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+$docDir = Join-Path $Prefix 'share\doc\mold'
+New-Item -ItemType Directory -Path $binDir, $docDir -Force | Out-Null
 
 $exeDst = Join-Path $binDir 'mold-link.exe'
 Copy-Item -LiteralPath $exeSrc -Destination $exeDst -Force
 
 if (Test-Path -LiteralPath $licenseSrc -PathType Leaf) {
-    Copy-Item -LiteralPath $licenseSrc -Destination (Join-Path $Prefix 'LICENSE') -Force
+    Copy-Item -LiteralPath $licenseSrc -Destination (Join-Path $docDir 'LICENSE') -Force
 }
 
 if ($CreateLldLinkAlias) {
@@ -60,13 +71,16 @@ if ($CreateLldLinkAlias) {
     }
 }
 
+$normalizedBin = $binDir.TrimEnd('\')
+$inProcessPath = ($env:PATH -split ';' | Where-Object { $_ -ne '' }) |
+    Where-Object { $_.TrimEnd('\').Equals($normalizedBin, [System.StringComparison]::OrdinalIgnoreCase) }
+
 if ($AddToPath) {
     $currentPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $entries = @()
     if ($currentPath) {
         $entries = $currentPath -split ';' | Where-Object { $_ -ne '' }
     }
-    $normalizedBin = $binDir.TrimEnd('\')
     $alreadyPresent = $entries | Where-Object { $_.TrimEnd('\').Equals($normalizedBin, [System.StringComparison]::OrdinalIgnoreCase) }
     if (-not $alreadyPresent) {
         $newPath = if ($currentPath) { "$currentPath;$binDir" } else { $binDir }
@@ -79,6 +93,6 @@ Write-Host "Installed mold-link to $exeDst"
 if ($CreateLldLinkAlias) {
     Write-Host "Installed alias: $(Join-Path $binDir 'lld-link.exe')"
 }
-Write-Host ""
-Write-Host "To use with Cargo:"
-Write-Host "  `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = '$exeDst'"
+if (-not $inProcessPath -and -not $AddToPath) {
+    Write-Host "Note: $binDir is not on PATH (re-run with -AddToPath or invoke by full path)."
+}
