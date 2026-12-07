@@ -275,10 +275,10 @@ fn usage() -> String {
         "defines can be answered with another by /ALTERNATENAME: or by the\n",
         "same directive in a file's directives; __ImageBase names the start of\n",
         "the image.\n\n",
-        "Not implemented yet: incremental links and the guard-check table.\n",
+        "Not implemented yet: LTCG/LTO bitcode and non-x64 targets.\n",
         "A .def file's IMPORTS lines are warned about and ignored, the way\n",
-        "link.exe handles them on today's platforms. Options outside that\n",
-        "range are refused by name; see COFF_PROGRESS.md for the stage plan.\n",
+        "link.exe handles them on today's platforms. Unsupported options are\n",
+        "refused by name.\n",
     ]
     .join("")
 }
