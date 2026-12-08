@@ -5,11 +5,13 @@ linker built as a fork of [rui314/mold](https://github.com/rui314/mold). It is
 designed as a fast drop-in replacement for MSVC `link.exe` and LLVM `lld-link`
 to speed up large C, C++, and Rust builds on Windows.
 
-In Chromium 161 benchmarks on Windows 11, `mold-link` links `chrome.dll`
-**2.0x faster** than `lld-link` without PDBs and **2.3x faster** with
-`/DEBUG:GHASH` PDBs in cold one-shot runs — and down to **0.33 s** on a 1-file
-edit-relink in persistent daemon mode; see [Benchmark](#benchmark) for full
-results.
+Across a 10-target Windows 11 benchmark suite (Chromium 161, LLVM/Clang 21,
+MySQL 9.6, Firefox `xul.dll`, TensorFlow, SQLite, and Rust self-link),
+`mold-link` achieves a **1.88x geometric mean speedup** over `lld-link` in cold
+one-shot runs — linking `chrome.dll` in **4.08 s** without PDBs (**1.87x**
+faster) and **6.49 s** with `/DEBUG:GHASH` PDBs (**2.19x** faster), and down to
+**0.33 s** on a 1-file edit-relink in persistent daemon mode; see
+[Benchmark](#benchmark) for full results.
 
 > **Fork notice:** This repository is an independent derivative of
 > [mold](https://github.com/rui314/mold) by Rui Ueyama, focused specifically on
@@ -36,30 +38,58 @@ iteration loops fast.
 ## Benchmark
 
 Here is a head-to-head comparison of `lld-link` (LLD 24.0.0), `bald-pe`
-(1.0.0), `radlink` (0.9.30 ALPHA), and `mold-link` (3.0.0) linking Chromium 161
-targets on Windows:
+(1.0.0), `radlink` (0.9.30 ALPHA), MSVC `link.exe` (14.52.37029.0), and
+`mold-link` (3.0.0) across 10 real-world Windows x64 targets (18 target/debug
+combinations):
 
-- **Machine:** AMD Ryzen 9 9950X3D (16 cores) running Microsoft Windows 11 Pro
-- **Method:** Strictly sequential runs; wall-clock median of 3 measured runs
-  after 1 warm-up run. All cold one-shot runs disable incremental/daemon caches
-  (`MOLD_DAEMON=off` for `mold-link`, `--no-incremental --cache=0` for
-  `bald-pe`).
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores), Microsoft Windows 11 Pro
+  (build 26200), 189.5 GiB RAM
+- **Method:** Rotated round-robin execution order per repetition; wall-clock
+  median of 3 measured runs after 1 warm-up run. All cold one-shot runs disable
+  incremental/daemon caches (`MOLD_DAEMON=off` for `mold-link`,
+  `--no-incremental --cache=0` for `bald-pe`).
 
 **Cold / one-shot builds (`/DEBUG:NONE`)**
 
-| Target (PE size) | `lld-link` | `bald-pe` | `radlink` | `mold-link` | `lld` / `mold` |
-|---|---:|---:|---:|---:|---:|
-| `chrome.exe` (~4.1 MiB) | 0.49 s | 0.48 s | 0.35 s | **0.27 s** | 1.8x |
-| `base_unittests.exe` (~50 MiB) | 1.39 s | 0.81 s | 0.99 s | **0.60 s** | 2.3x |
-| `chrome.dll` (~492 MiB) | 8.11 s | 8.97 s | 10.25 s | **4.05 s** | 2.0x |
+| Target (PE size) | `lld-link` | `bald-pe` | `radlink` | MSVC `link` | `mold-link` | `lld` / `mold` |
+|---|---:|---:|---:|---:|---:|---:|
+| `chrome_wer.dll` (0.1 MiB) | 46.3 ms | 37.0 ms | 36.7 ms | 63.0 ms | **31.2 ms** | 1.49x |
+| `sqlite` (1.0 MiB) | 45.9 ms | 33.4 ms | 47.3 ms | 64.9 ms | **32.9 ms** | 1.40x |
+| `chrome.exe` (4.1 MiB) | 198 ms | 208 ms | 201 ms | — | **102 ms** | 1.94x |
+| `rust-selflink` (8.6 MiB) | 156 ms | 86.1 ms | 95.4 ms | 235 ms | **80.8 ms** | 1.93x |
+| `base_unittests.exe` (50 MiB) | 644 ms | 682 ms | 832 ms | — | **358 ms** | 1.80x |
+| `mysqld.exe` (52 MiB) | 595 ms | 483 ms | 546 ms | 1.47 s | **323 ms** | 1.84x |
+| `clang.exe` (123 MiB) | 998 ms | 543 ms | 810 ms | 2.36 s | **428 ms** | 2.33x |
+| `xul.dll` (Firefox, 185 MiB) | 1.69 s | 14.56 s | 2.20 s | FAIL¹ | **917 ms** | 1.84x |
+| `chrome.dll` (492 MiB) | 7.64 s | 8.11 s | 8.12 s | — | **4.08 s** | 1.87x |
+| `_pywrap_tensorflow_common.dll` (1.01 GiB) | 5.12 s | 5.29 s | FAIL² | FAIL³ | **3.36 s** | 1.52x |
 
 **Cold / one-shot builds (`/DEBUG:GHASH`, with PDB)**
 
-| Target (PE + PDB size) | `lld-link` | `bald-pe` | `radlink` | `mold-link` | `lld` / `mold` |
+| Target (PE + `mold` PDB size) | `lld-link` | `bald-pe` | `radlink` | `mold-link` | `lld` / `mold` |
 |---|---:|---:|---:|---:|---:|
-| `chrome.exe` (~4.1 MiB + ~41 MiB PDB) | 0.63 s | 0.77 s | 0.51 s | **0.30 s** | 2.1x |
-| `base_unittests.exe` (~50 MiB + ~219 MiB PDB) | 1.25 s | 1.08 s | 1.29 s | **0.66 s** | 1.9x |
-| `chrome.dll` (~492 MiB + ~2.6 GiB PDB) | 15.91 s | 14.48 s | 12.53 s | **6.86 s** | 2.3x |
+| `chrome_wer.dll` (0.1 MiB + 3.2 MiB PDB) | 76.0 ms | 74.5 ms | 51.2 ms | **40.1 ms** | 1.89x |
+| `chrome.exe` (4.1 MiB + 30 MiB PDB) | 326 ms | 382 ms | 275 ms | **133 ms** | 2.44x |
+| `base_unittests.exe` (50 MiB + 207 MiB PDB) | 1.17 s | 945 ms | 1.11 s | **559 ms** | 2.09x |
+| `mysqld.exe` (58 MiB + 323 MiB PDB) | 1.13 s | 778 ms | 757 ms | **631 ms** | 1.80x |
+| `clang.exe` (135 MiB + 823 MiB PDB) | 2.37 s | 1.54 s | 1.40 s | **1.16 s** | 2.05x |
+| `xul.dll` (Firefox, 185 MiB + 1.65 GiB PDB) | 6.30 s | 17.28 s | 5.96 s | **3.36 s** | 1.87x |
+| `chrome.dll` (492 MiB + 2.44 GiB PDB) | 14.22 s | 11.48 s | 11.41 s | **6.49 s** | 2.19x |
+| `_pywrap_tensorflow_common.dll` (1.01 GiB + 7.33 GiB PDB) | FAIL⁴ | FAIL⁵ | FAIL² | **9.96 s** | — |
+
+- **Geometric mean speedup (shared passing cases):** **1.88x** vs `lld-link`
+  (n=17), **1.92x** vs `bald-pe` (n=17; **1.56x** excluding Firefox `xul.dll`),
+  **1.66x** vs `radlink` (n=16), **3.11x** vs MSVC `link.exe` (n=5), and
+  **1.49x** over the fastest competitor per target (`mold-link` placed #1 in
+  18/18 cells; `sqlite/none` vs `bald-pe` is within 0.5 ms / <1σ).
+- **Output sizes:** `mold-link` produces **4%–26% smaller PDBs** than
+  competitors on every `/DEBUG:GHASH` target (e.g., `chrome.dll.pdb`: 2.44 GiB
+  vs `lld-link` 2.98 GiB), while PE outputs are ~3%–7% larger.
+- ¹ MSVC `link.exe` failed with `LNK1107` on `translator_gn.lib`. ² `radlink`
+  emitted a truncated 7.6–8.2 KiB PE stub. ³ MSVC `link.exe` failed with
+  `LNK1227` (conflicting weak external). ⁴ `lld-link` failed writing the >4 GiB
+  PDB (`Stream Error: The stream is too short`). ⁵ `bald-pe` failed with
+  `PDB type stream exceeds 4 GiB`.
 
 **Persistent daemon mode (1-file edit-relink on `chrome.dll`)**
 
