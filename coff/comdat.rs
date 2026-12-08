@@ -123,8 +123,8 @@ pub fn all<'a>(object: &reader::Object<'a>, depth: u8) -> Vec<Option<Comdat<'a>>
     // O(1) with zero hashing; only subsequent distinct names spill to
     // `extra_values`.
     let mut first_other: Vec<Option<(&'a [u8], u32)>> = vec![None; count];
-    let mut extra_values: std::collections::HashMap<(usize, &'a [u8]), u32> =
-        std::collections::HashMap::new();
+    let mut extra_values: crate::hash::FastMap<(usize, &'a [u8]), u32> =
+        crate::hash::FastMap::default();
     for symbol in &object.symbols {
         let number = symbol.record.section_number.get();
         if number <= 0 {

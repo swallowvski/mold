@@ -63,7 +63,7 @@ impl std::error::Error for ArchiveError {}
 #[derive(Debug)]
 pub struct Member<'a> {
     /// The member's own name, long names already resolved.
-    pub name: Vec<u8>,
+    pub name: &'a [u8],
     pub data: &'a [u8],
     /// Where the member's 60-byte header begins in the file. The symbol index
     /// names members by exactly this position, so the two can be matched up.
@@ -169,16 +169,24 @@ impl<'a> Archive<'a> {
         let heads: Vec<usize> = self.objects().map(|m| m.offset).collect();
         let mut out = Vec::with_capacity(count);
         let mut names = &index[table..];
+        let mut last_rva = usize::MAX;
+        let mut last_pos = usize::MAX;
         for i in 0..count {
             let at = 4 + i * 4;
             let rva = u32::from_be_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]])
                 as usize;
-            let Some(end) = names.iter().position(|&byte| byte == 0) else {
+            let Some((name, rest)) = mold_common::bytes::split_once(names, 0) else {
                 break;
             };
-            let name = &names[..end];
-            names = &names[end + 1..];
-            if let Ok(position) = heads.binary_search(&rva) {
+            names = rest;
+            let position = if rva == last_rva {
+                last_pos
+            } else {
+                last_rva = rva;
+                last_pos = heads.binary_search(&rva).unwrap_or(usize::MAX);
+                last_pos
+            };
+            if position != usize::MAX {
                 out.push((name, position));
             }
         }
@@ -193,7 +201,7 @@ impl<'a> Archive<'a> {
 
 /// The name a member header stores, with MSVC's spellings resolved. None for
 /// a pseudo-member: the symbol index (`/`) and the long-name table (`//`).
-fn member_name<'a>(field: &'a [u8], strtab: &'a [u8], thin: bool) -> Option<Vec<u8>> {
+fn member_name<'a>(field: &'a [u8], strtab: &'a [u8], thin: bool) -> Option<&'a [u8]> {
     if let Some(rest) = field.strip_prefix(b"/") {
         if rest.is_empty() {
             return None;
@@ -210,14 +218,14 @@ fn member_name<'a>(field: &'a [u8], strtab: &'a [u8], thin: bool) -> Option<Vec<
         if thin || terminator.is_some_and(|end| start[end] == b'\n') {
             let name = &start[..terminator.unwrap_or(start.len())];
             let name = name.strip_suffix(b"\r").unwrap_or(name);
-            return Some(name.strip_suffix(b"/").unwrap_or(name).to_vec());
+            return Some(name.strip_suffix(b"/").unwrap_or(name));
         }
         let end = start.iter().position(|&b| b == b'/' || b == 0).unwrap_or(start.len());
-        return Some(start[..end].to_vec());
+        return Some(&start[..end]);
     }
     // A short name, space-padded and terminated with `/`.
     let end = field.iter().position(|&b| b == b'/').unwrap_or(field.len());
-    Some(field[..end].to_vec())
+    Some(&field[..end])
 }
 
 /// Whether a member's bytes are a COFF object, an import library's stub, or
@@ -524,7 +532,7 @@ mod tests {
         let parsed = Archive::parse("thin.lib", &bytes).unwrap();
         assert!(parsed.thin);
         assert_eq!(
-            parsed.members.iter().map(|m| m.name.as_slice()).collect::<Vec<_>>(),
+            parsed.members.iter().map(|m| m.name).collect::<Vec<_>>(),
             [b"sub/first.obj".as_slice(), b"sub/second.obj".as_slice()]
         );
         assert!(parsed.members.iter().all(|m| m.is_object && !m.is_import && m.data.is_empty()));

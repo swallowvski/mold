@@ -52,6 +52,9 @@ pub(crate) struct DefaultLibraries {
     pub(crate) resources: Vec<ResourceEntry>,
     /// Directories named by `/LIBPATH:`, searched after the current one.
     pub(crate) paths: Vec<PathBuf>,
+    /// True when `LIB` was unset in one-shot mode and installed toolchain dirs
+    /// have not yet been discovered; populated lazily on the first lookup miss.
+    pub(crate) pending_installed_dirs: bool,
     /// Whether the inputs themselves may ask. `/NODEFAULTLIB` says no; a name
     /// given on the command line still counts, because refusing to link what
     /// the user wrote out loud is not what the option asks for.
@@ -100,6 +103,7 @@ impl DefaultLibraries {
                 })
                 .collect(),
             paths: self.paths.clone(),
+            pending_installed_dirs: self.pending_installed_dirs,
             from_objects: self.from_objects,
             aliases: self.aliases.clone(),
             disallowed: self.disallowed.clone(),
@@ -160,6 +164,7 @@ impl DefaultLibraries {
 
     pub(crate) fn with_daemon(args: &Args, daemon: Option<&mut DaemonState>) -> Self {
         let lib_env = std::env::var_os("LIB");
+        let mut pending_installed_dirs = false;
         let installed = if lib_env.is_some() {
             Vec::new()
         } else if let Some(daemon) = daemon {
@@ -172,7 +177,8 @@ impl DefaultLibraries {
             }
             dirs.as_ref().unwrap().2.clone()
         } else {
-            Self::installed_library_dirs(&Self::program_file_roots())
+            pending_installed_dirs = true;
+            Vec::new()
         };
         let mut me = Self {
             queue: VecDeque::new(),
@@ -181,6 +187,7 @@ impl DefaultLibraries {
             read_files: HashSet::new(),
             resources: Vec::new(),
             paths: Self::search_dirs(&args.library_paths, lib_env.as_deref(), &installed),
+            pending_installed_dirs,
             from_objects: !args.no_default_libs,
             aliases: HashMap::new(),
             disallowed: HashSet::new(),
@@ -592,24 +599,73 @@ impl DefaultLibraries {
         }
     }
 
+    /// Appends installed Windows Kits / MSVC library directories on first miss.
+    pub(crate) fn ensure_installed_dirs(&mut self) -> usize {
+        let prev = self.paths.len();
+        if self.pending_installed_dirs {
+            self.pending_installed_dirs = false;
+            for dir in Self::installed_library_dirs(&Self::program_file_roots()) {
+                if !self.paths.iter().any(|held| held == &dir) {
+                    self.paths.push(dir);
+                }
+            }
+        }
+        prev
+    }
+
     /// The file a library name refers to: as given, and with `.lib` added
     /// when it has no extension, in the current directory and then in each
     /// `/LIBPATH:` in the order they were given.
-    pub(crate) fn locate(&self, name: &str) -> Option<PathBuf> {
-        locate_in_paths(&self.paths, name)
+    pub(crate) fn locate(&mut self, name: &str) -> Option<PathBuf> {
+        if let Some(found) = locate_in_paths(&self.paths, name) {
+            return Some(found);
+        }
+        if self.pending_installed_dirs {
+            let start = self.ensure_installed_dirs();
+            return locate_in_dirs(&self.paths[start..], name);
+        }
+        None
     }
 }
 
-pub(crate) fn locate_in_paths(search_paths: &[PathBuf], name: &str) -> Option<PathBuf> {
-    let mut tried = vec![name.to_owned()];
-    if Path::new(name).extension().is_none() {
-        tried.push(format!("{name}.lib"));
+fn locate_in_dirs(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    let with_lib = Path::new(name).extension().is_none().then(|| format!("{name}.lib"));
+    let mut buf = PathBuf::new();
+    for dir in dirs {
+        buf.clear();
+        buf.push(dir);
+        buf.push(name);
+        if buf.is_file() {
+            return Some(buf);
+        }
+        if let Some(alt) = &with_lib {
+            buf.clear();
+            buf.push(dir);
+            buf.push(alt);
+            if buf.is_file() {
+                return Some(buf);
+            }
+        }
     }
-    for dir in std::iter::once(PathBuf::from(".")).chain(search_paths.iter().cloned()) {
-        for candidate in &tried {
-            let path = dir.join(candidate);
-            if path.is_file() {
-                return Some(path);
+    None
+}
+
+pub(crate) fn locate_in_paths(search_paths: &[PathBuf], name: &str) -> Option<PathBuf> {
+    let with_lib = Path::new(name).extension().is_none().then(|| format!("{name}.lib"));
+    let mut buf = PathBuf::new();
+    for dir in std::iter::once(Path::new(".")).chain(search_paths.iter().map(PathBuf::as_path)) {
+        buf.clear();
+        buf.push(dir);
+        buf.push(name);
+        if buf.is_file() {
+            return Some(buf);
+        }
+        if let Some(alt) = &with_lib {
+            buf.clear();
+            buf.push(dir);
+            buf.push(alt);
+            if buf.is_file() {
+                return Some(buf);
             }
         }
     }

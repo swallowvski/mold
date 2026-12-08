@@ -19,10 +19,10 @@ pub(crate) fn import_name(name: &[u8]) -> &[u8] {
 
 /// An import library's offer: a name, the DLL it comes from, and the hint
 /// that DLL's export table gives it.
-#[derive(Debug, Clone)]
-pub(crate) struct ImportOffer {
-    pub(crate) dll: Vec<u8>,
-    pub(crate) name: Vec<u8>,
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ImportOffer<'a> {
+    pub(crate) dll: &'a [u8],
+    pub(crate) name: &'a [u8],
     pub(crate) hint: u16,
 }
 

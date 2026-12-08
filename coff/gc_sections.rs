@@ -36,7 +36,8 @@ pub(crate) fn drop_unreachable<'a>(
 ) {
     const COMDAT_BIT: u32 = 1 << 31;
     let def_sec: Vec<AtomicU64> = (0..sym_table.len()).map(|_| AtomicU64::new(u64::MAX)).collect();
-    parallel_for_range(inputs.len(), 32, |lo, hi| {
+    let input_chunk = (inputs.len() / 64).clamp(1, 16);
+    parallel_for_range(inputs.len(), input_chunk, |lo, hi| {
         for oi in lo..hi {
             let input = &inputs[oi];
             let object_rank = (oi as u64) << 32;
@@ -92,8 +93,7 @@ pub(crate) fn drop_unreachable<'a>(
         })
         .collect();
 
-    let objects: Vec<usize> = (0..inputs.len()).collect();
-    let resolved_syms = parallel_map(&objects, |&oi| {
+    let resolve_obj = |oi: usize| {
         inputs[oi]
             .object
             .symbols
@@ -117,7 +117,13 @@ pub(crate) fn drop_unreachable<'a>(
                 direct(id).or_else(|| alias_def.get(&id).copied()).unwrap_or(UNRESOLVED)
             })
             .collect::<Vec<_>>()
-    });
+    };
+    let resolved_syms: Vec<Vec<(u32, u32)>> = if inputs.len() < 16 {
+        (0..inputs.len()).map(resolve_obj).collect()
+    } else {
+        let objects: Vec<usize> = (0..inputs.len()).collect();
+        parallel_map(&objects, |&oi| resolve_obj(oi))
+    };
 
     // Reaching any section keeps its entire associative component. Run a
     // parallel wavefront BFS using an atomic byte array so all 2.8M+
@@ -264,7 +270,7 @@ pub(crate) fn drop_unreachable<'a>(
     drop(def_sec);
     drop(alias_def);
     while !frontier.is_empty() {
-        if frontier.len() >= 128 {
+        if frontier.len() >= 256 {
             let chunk_size = (frontier.len() / 32).clamp(32, 512);
             let chunks: Vec<&[(u32, u32)]> = frontier.chunks(chunk_size).collect();
             let next_parts = parallel_map(&chunks, |chunk| {
@@ -352,7 +358,7 @@ pub(crate) fn drop_unreachable<'a>(
     let dropped_ptr = dropped.as_mut_ptr() as usize;
     let sec_base_ref = &sec_base;
     let kept_ref = &kept;
-    parallel_for_range(inputs.len(), 32, |lo, hi| {
+    parallel_for_range(inputs.len(), input_chunk, |lo, hi| {
         for oi in lo..hi {
             // SAFETY: Each `oi` in `0..inputs.len()` is owned by one worker.
             let d = unsafe { &mut *(dropped_ptr as *mut Vec<bool>).add(oi) };

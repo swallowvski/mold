@@ -365,7 +365,7 @@ fn linker_directives_are_split_the_way_the_format_writes_them() {
     // directory first and then in each /LIBPATH:.
     let mut args = asking(false, &[]);
     args.library_paths = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).with_file_name("link")];
-    let defaults = DefaultLibraries::new(&args);
+    let mut defaults = DefaultLibraries::new(&args);
     let found = defaults.locate("main.rs").expect("the crate's own file is in a /LIBPATH:");
     assert!(found.ends_with("main.rs"), "{found:?}");
     assert!(defaults.locate("no_such_library_anywhere").is_none());

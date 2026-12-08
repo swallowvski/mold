@@ -52,3 +52,4 @@ panic = "unwind"
 # Copying generic and inline functions once per crate instead of once per
 # codegen unit makes the executable about a quarter smaller.
 codegen-units = 1
+lto = "thin"

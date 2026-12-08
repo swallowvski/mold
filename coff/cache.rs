@@ -1,7 +1,6 @@
 //! Daemon-owned input and target caches and their request lifetimes.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ffi::OsString;
 use std::hash::Hash;
 use std::io;
@@ -114,7 +113,7 @@ impl CachedObject {
 }
 
 pub(crate) struct CachedMember {
-    pub(crate) name: Vec<u8>,
+    pub(crate) name: &'static [u8],
     pub(crate) data: &'static [u8],
     pub(crate) fallback: Option<Arc<CachedObject>>,
 }
@@ -123,8 +122,8 @@ pub(crate) struct CachedArchive {
     pub(crate) thin: bool,
     pub(crate) members: Vec<CachedMember>,
     pub(crate) symbols: Arc<ArchiveSymbols<'static>>,
-    pub(crate) imports: Arc<HashMap<Vec<u8>, ImportOffer>>,
-    pub(crate) directives: Vec<(Vec<u8>, &'static [u8])>,
+    pub(crate) imports: Arc<FastMap<&'static [u8], ImportOffer<'static>>>,
+    pub(crate) directives: Vec<(&'static [u8], &'static [u8])>,
     pub(crate) index_description: Option<String>,
     pub(crate) _backing: Arc<[u8]>,
 }
@@ -146,22 +145,11 @@ impl CachedFile {
                     + archive
                         .members
                         .iter()
-                        .map(|m| {
-                            m.name.capacity()
-                                + m.fallback.as_ref().map_or(0, |o| o.metadata_bytes())
-                        })
+                        .map(|m| m.fallback.as_ref().map_or(0, |o| o.metadata_bytes()))
                         .sum::<usize>()
                     + archive.symbols.capacity() * size_of::<(u64, &[u8], usize)>()
-                    + archive.imports.capacity() * size_of::<(Vec<u8>, ImportOffer)>()
-                    + archive
-                        .imports
-                        .iter()
-                        .map(|(name, offer)| {
-                            name.capacity() + offer.dll.capacity() + offer.name.capacity()
-                        })
-                        .sum::<usize>()
-                    + archive.directives.capacity() * size_of::<(Vec<u8>, &[u8])>()
-                    + archive.directives.iter().map(|(name, _)| name.capacity()).sum::<usize>()
+                    + archive.imports.capacity() * size_of::<(&[u8], ImportOffer<'static>)>()
+                    + archive.directives.capacity() * size_of::<(&[u8], &[u8])>()
             }
             Self::Resources(entries) => {
                 entries.capacity() * size_of::<ResourceEntry>()

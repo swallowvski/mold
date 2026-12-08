@@ -76,7 +76,9 @@ impl std::hash::Hasher for IdentityHasher {
     }
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.0 = i;
+        // Rotate past the 6 shard-selection bits (`i >> 58`) so hashbrown's
+        // top-7-bit H2 SIMD tag retains full entropy inside every shard.
+        self.0 = i.rotate_left(6);
     }
 }
 pub(crate) type IdentityBuildHasher = std::hash::BuildHasherDefault<IdentityHasher>;

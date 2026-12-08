@@ -200,28 +200,55 @@ fn link_request(
         } else {
             (b"main".as_slice(), b"wmain".as_slice())
         };
-        let found = parallel_map(&inputs, |input| {
-            let mut has_primary = false;
-            let mut has_unicode = false;
-            for name in defines_of(input) {
-                if name == primary {
-                    has_primary = true;
-                } else if name == unicode {
-                    has_unicode = true;
+        let (mut has_primary, mut has_unicode) = (false, false);
+        if inputs.len() >= 32 {
+            let found = parallel_map(&inputs, |input| {
+                let mut p = false;
+                let mut u = false;
+                for name in defines_of(input) {
+                    if name == primary {
+                        p = true;
+                        break;
+                    } else if name == unicode {
+                        u = true;
+                    }
+                }
+                (p, u)
+            });
+            has_primary = found.iter().any(|&(p, _)| p);
+            has_unicode = found.iter().any(|&(_, u)| u);
+        } else {
+            for input in &inputs {
+                for name in defines_of(input) {
+                    if name == primary {
+                        has_primary = true;
+                        break;
+                    } else if name == unicode {
+                        has_unicode = true;
+                    }
+                }
+                if has_primary {
+                    break;
                 }
             }
-            (has_primary, has_unicode)
-        });
-        let primary_h = fast_hash_bytes(primary);
-        let unicode_h = fast_hash_bytes(unicode);
-        let has_primary = found.iter().any(|&(p, _)| p)
-            || libraries
-                .iter()
-                .any(|lib| lib.symbols.iter().any(|&(h, s, _)| h == primary_h && s == primary));
-        let has_unicode = found.iter().any(|&(_, u)| u)
-            || libraries
-                .iter()
-                .any(|lib| lib.symbols.iter().any(|&(h, s, _)| h == unicode_h && s == unicode));
+        }
+        if !has_primary {
+            let primary_h = fast_hash_bytes(primary);
+            let unicode_h = fast_hash_bytes(unicode);
+            for lib in &libraries {
+                for &(h, s, _) in lib.symbols.iter() {
+                    if h == primary_h && s == primary {
+                        has_primary = true;
+                        break;
+                    } else if !has_unicode && h == unicode_h && s == unicode {
+                        has_unicode = true;
+                    }
+                }
+                if has_primary {
+                    break;
+                }
+            }
+        }
         if !has_primary && has_unicode {
             args.entry = Some(
                 if args.subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI {

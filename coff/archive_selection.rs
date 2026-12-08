@@ -338,39 +338,49 @@ pub(crate) fn select_members<'a>(
         let def_ptr = defined.as_mut_ptr() as usize;
         let rel_ptr = relative.as_mut_ptr() as usize;
         let want_ptr = wanted.as_mut_ptr() as usize;
-        parallel_for_range(SHARDS, 1, |lo, hi| {
-            for s in lo..hi {
-                // SAFETY: Each worker owns its shard in all three tables.
-                let (def_s, rel_s, want_s) = unsafe {
-                    (
-                        &mut *(def_ptr as *mut ShardSet).add(s),
-                        &mut *(rel_ptr as *mut ShardSet).add(s),
-                        &mut *(want_ptr as *mut ShardSet).add(s),
-                    )
-                };
-                for chunk in &chunks {
-                    for &(key, thunkable) in &chunk[s] {
-                        if let Some(thunkable) = thunkable {
-                            if thunkable {
-                                rel_s.insert(key, ());
-                            }
-                            if !def_s.contains_key(&key) {
-                                want_s.insert(key, ());
-                            }
-                        } else {
-                            def_s.insert(key, ());
-                            want_s.remove(&key);
+        let total_entries: usize = chunks.iter().flat_map(|c| c.iter()).map(Vec::len).sum();
+        let merge_shard = |s: usize| {
+            // SAFETY: Each worker owns its shard in all three tables.
+            let (def_s, rel_s, want_s) = unsafe {
+                (
+                    &mut *(def_ptr as *mut ShardSet).add(s),
+                    &mut *(rel_ptr as *mut ShardSet).add(s),
+                    &mut *(want_ptr as *mut ShardSet).add(s),
+                )
+            };
+            for chunk in &chunks {
+                for &(key, thunkable) in &chunk[s] {
+                    if let Some(thunkable) = thunkable {
+                        if thunkable {
+                            rel_s.insert(key, ());
                         }
+                        if !def_s.contains_key(&key) {
+                            want_s.insert(key, ());
+                        }
+                    } else {
+                        def_s.insert(key, ());
+                        want_s.remove(&key);
                     }
                 }
             }
-        });
+        };
+        if total_entries < 1024 {
+            for s in 0..SHARDS {
+                merge_shard(s);
+            }
+        } else {
+            parallel_for_range(SHARDS, 4, |lo, hi| {
+                for s in lo..hi {
+                    merge_shard(s);
+                }
+            });
+        }
     }
 
     let mut indexed_libs = 0usize;
     let mut sym_index_shards: Vec<SymShard> = (0..SHARDS).map(|_| IdentityMap::default()).collect();
     // The first library offering a plain name owns both import spellings.
-    let mut imp_index: FastMap<Vec<u8>, usize> = FastMap::default();
+    let mut imp_index: FastMap<&'a [u8], usize> = FastMap::default();
 
     // Build `defined`, `relative` (only thunkable names), and initial
     // `wanted` directly in parallel hash shards via 1x pre-bucketing.
@@ -409,7 +419,11 @@ pub(crate) fn select_members<'a>(
         })
     };
     let shard_ids: [usize; SHARDS] = std::array::from_fn(|i| i);
-    let init_shards = parallel_map(&shard_ids, |&s| {
+    let total_init: usize = init_chunks
+        .iter()
+        .flat_map(|(d, r)| d.iter().map(Vec::len).chain(r.iter().map(Vec::len)))
+        .sum();
+    let build_init_shard = |s: usize| {
         let def_est: usize = init_chunks.iter().map(|(d, _)| d[s].len()).sum();
         let mut def_s: ShardSet =
             IdentityMap::with_capacity_and_hasher(def_est, IdentityBuildHasher::default());
@@ -431,7 +445,12 @@ pub(crate) fn select_members<'a>(
             }
         }
         (def_s, rel_s, want_s)
-    });
+    };
+    let init_shards: Vec<_> = if total_init < 2048 {
+        (0..SHARDS).map(build_init_shard).collect()
+    } else {
+        parallel_map(&shard_ids, |&s| build_init_shard(s))
+    };
     drop(init_chunks);
     let mut defined_shards: Vec<ShardSet> = Vec::with_capacity(SHARDS);
     let mut relative_shards: Vec<ShardSet> = Vec::with_capacity(SHARDS);
@@ -528,36 +547,50 @@ pub(crate) fn select_members<'a>(
         if libs_grew {
             let _t_idx = timers.start("index");
             let new_slice = &libraries[prev_indexed_libs..];
-            let chunks = parallel_bucket_shards::<Vec<_>>(new_slice.len(), |lo, hi, buckets| {
-                for (offset, library) in new_slice[lo..hi].iter().enumerate() {
-                    let li = prev_indexed_libs + lo + offset;
+            let total_new_syms: usize = new_slice.iter().map(|l| l.symbols.len()).sum();
+            if total_new_syms < 2048 {
+                for (offset, library) in new_slice.iter().enumerate() {
+                    let li = prev_indexed_libs + offset;
                     for &(h, sym, member) in library.symbols.iter() {
-                        buckets[shard_of(h)].push((li, PreHashed(h, sym), member));
+                        sym_index_shards[shard_of(h)]
+                            .entry(PreHashed(h, sym))
+                            .and_modify(|slot| slot.push_unique_lib(li, member))
+                            .or_insert(SymOffer::One([(li, member)]));
                     }
                 }
-            });
-            let sym_ptr = sym_index_shards.as_mut_ptr() as usize;
-            parallel_for_range(SHARDS, 1, |s_lo, s_hi| {
-                for s in s_lo..s_hi {
-                    // SAFETY: Each shard index is unique across workers.
-                    let sym_s = unsafe { &mut *(sym_ptr as *mut SymShard).add(s) };
-                    for chunk in &chunks {
-                        for &(li, key, member) in &chunk[s] {
-                            sym_s
-                                .entry(key)
-                                .and_modify(|slot| slot.push_unique_lib(li, member))
-                                .or_insert(SymOffer::One([(li, member)]));
+            } else {
+                let chunks =
+                    parallel_bucket_shards::<Vec<_>>(new_slice.len(), |lo, hi, buckets| {
+                        for (offset, library) in new_slice[lo..hi].iter().enumerate() {
+                            let li = prev_indexed_libs + lo + offset;
+                            for &(h, sym, member) in library.symbols.iter() {
+                                buckets[shard_of(h)].push((li, PreHashed(h, sym), member));
+                            }
+                        }
+                    });
+                let sym_ptr = sym_index_shards.as_mut_ptr() as usize;
+                parallel_for_range(SHARDS, 4, |s_lo, s_hi| {
+                    for s in s_lo..s_hi {
+                        // SAFETY: Each shard index is unique across workers.
+                        let sym_s = unsafe { &mut *(sym_ptr as *mut SymShard).add(s) };
+                        for chunk in &chunks {
+                            for &(li, key, member) in &chunk[s] {
+                                sym_s
+                                    .entry(key)
+                                    .and_modify(|slot| slot.push_unique_lib(li, member))
+                                    .or_insert(SymOffer::One([(li, member)]));
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
             imp_index.reserve(new_slice.iter().map(|l| l.imports.len()).sum());
             for (offset, library) in new_slice.iter().enumerate() {
-                for name in library.imports.keys() {
+                for &name in library.imports.keys() {
                     if prev_indexed_libs > 0 {
-                        new_imp_names.insert(name.as_slice());
+                        new_imp_names.insert(name);
                     }
-                    imp_index.entry(name.clone()).or_insert(prev_indexed_libs + offset);
+                    imp_index.entry(name).or_insert(prev_indexed_libs + offset);
                 }
             }
             indexed_libs = libraries.len();
@@ -566,6 +599,12 @@ pub(crate) fn select_members<'a>(
         prev_alias_count = defaults.aliases.len();
 
         let mut t_collect = timers.start("collect");
+        let want_work: usize = wanted_shards.iter().map(IdentityMap::len).sum();
+        let unm_work: usize = if libs_grew || aliases_grew {
+            unmatched_shards.iter().map(IdentityMap::len).sum()
+        } else {
+            0
+        };
         let want_ptr = wanted_shards.as_mut_ptr() as usize;
         let unm_ptr = unmatched_shards.as_mut_ptr() as usize;
         let libraries_ref = &*libraries;
@@ -574,28 +613,30 @@ pub(crate) fn select_members<'a>(
         let imp_ref = &imp_index;
         let taken_plain_ref = &taken_plain;
         let defaults_ref = &*defaults;
-        let shard_wanted: Vec<Vec<PreHashed<'a>>> = parallel_map(&shard_ids, |&s| {
+        let collect_shard = |s: usize| {
             // SAFETY: Each shard has disjoint mutable access to both tables.
             let want_s = unsafe { &mut *(want_ptr as *mut ShardSet).add(s) };
             let unm_s = unsafe { &mut *(unm_ptr as *mut ShardSet).add(s) };
             let def_s = &def_shards_ref[s];
             let sym_s = &sym_shards_ref[s];
-            if libs_grew || aliases_grew {
+            if (libs_grew || aliases_grew) && !unm_s.is_empty() {
                 unm_s.retain(|key, _| {
                     let plain = import_name(key.1);
                     if def_s.contains_key(key) || taken_plain_ref.contains(plain) {
                         return false;
                     }
-                    if (libs_grew
+                    let direct_grew = libs_grew
                         && (sym_s.get(key).is_some_and(|slot| slot.last_li() >= prev_indexed_libs)
-                            || new_imp_names.contains(plain)))
-                        || defaults_ref.aliases.contains_key(key.1)
-                    {
+                            || new_imp_names.contains(plain));
+                    if direct_grew || defaults_ref.aliases.contains_key(key.1) {
                         want_s.insert(*key, ());
                         return false;
                     }
                     true
                 });
+            }
+            if want_s.is_empty() {
+                return Vec::new();
             }
             let mut local_wanted = Vec::new();
             let mut to_remove: Vec<(PreHashed<'a>, bool)> = Vec::new();
@@ -635,14 +676,25 @@ pub(crate) fn select_members<'a>(
                 }
             }
             local_wanted
-        });
-        let total_wanted: usize = shard_wanted.iter().map(Vec::len).sum();
-        let mut wanted: Vec<PreHashed<'a>> = Vec::with_capacity(total_wanted);
-        for w in shard_wanted {
-            wanted.extend(w);
-        }
-        if wanted.len() >= 1024 {
-            parallel_sort_by(&mut wanted, 1024, |a, b| a.1.cmp(b.1));
+        };
+        let mut wanted: Vec<PreHashed<'a>> = if want_work + unm_work < 1024 {
+            let mut out = Vec::with_capacity(want_work);
+            for s in 0..SHARDS {
+                out.extend(collect_shard(s));
+            }
+            out
+        } else {
+            let shard_wanted: Vec<Vec<PreHashed<'a>>> =
+                parallel_map(&shard_ids, |&s| collect_shard(s));
+            let total_wanted: usize = shard_wanted.iter().map(Vec::len).sum();
+            let mut out = Vec::with_capacity(total_wanted);
+            for w in shard_wanted {
+                out.extend(w);
+            }
+            out
+        };
+        if wanted.len() >= 4096 {
+            parallel_sort_by(&mut wanted, 4096, |a, b| a.1.cmp(b.1));
         } else {
             wanted.sort_unstable_by(|a, b| a.1.cmp(b.1));
         }
@@ -656,9 +708,11 @@ pub(crate) fn select_members<'a>(
         // name the link was pointed at: `/ALTERNATENAME:A=B` says to ask for B
         // where the program says A. The alias is followed only when A would
         // otherwise go unanswered, so a real definition always wins.
-        let mut asked: Vec<PreHashed<'_>> = wanted.clone();
+        let mut asked: Vec<PreHashed<'_>> = wanted;
         if !defaults.aliases.is_empty() {
-            for &key in &wanted {
+            let base_len = asked.len();
+            for i in 0..base_len {
+                let key = asked[i];
                 if defaults.aliases.contains_key(key.1)
                     && !(sym_get_hashed(&sym_index_shards, key).is_some()
                         || imp_index.contains_key(import_name(key.1)))
@@ -861,7 +915,7 @@ pub(crate) fn select_members<'a>(
             let Some(&li) = imp_index.get(plain) else { continue };
             let offer = &libraries[li].imports[plain];
             let wants_thunk = key.1 == offer.name && shard_contains_hashed(&relative_shards, key);
-            let key = (offer.dll.to_ascii_lowercase(), offer.name.clone());
+            let key = (offer.dll.to_ascii_lowercase(), offer.name.to_vec());
             match taken.get_mut(&key) {
                 Some((_, _, thunk)) => {
                     if wants_thunk && !*thunk {
@@ -870,14 +924,14 @@ pub(crate) fn select_members<'a>(
                     }
                 }
                 None => {
-                    if is_delay_loaded(&offer.dll, delay_loads) && !delay_helper_requested {
+                    if is_delay_loaded(offer.dll, delay_loads) && !delay_helper_requested {
                         delay_helper_requested = true;
                         if !shard_contains(&defined_shards, b"__delayLoadHelper2".as_slice()) {
                             shard_insert(&mut wanted_shards, b"__delayLoadHelper2");
                         }
                     }
-                    taken_plain.insert(offer.name.clone());
-                    taken.insert(key, (offer.dll.clone(), offer.hint, wants_thunk));
+                    taken_plain.insert(offer.name.to_vec());
+                    taken.insert(key, (offer.dll.to_vec(), offer.hint, wants_thunk));
                     took = true;
                 }
             }

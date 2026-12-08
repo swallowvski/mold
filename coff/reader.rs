@@ -379,19 +379,21 @@ fn read_sections<'a>(
                 "the relocation table",
             )?)
         };
-        let mut max_idx = 0u32;
-        for reloc in relocations {
-            max_idx = max_idx.max(reloc.symbol_table_index.get());
-        }
-        if !relocations.is_empty() && (max_idx as usize) >= num_symbol_records {
+        if !relocations.is_empty() && !sec_name.starts_with(b".debug$") {
+            let mut max_idx = 0u32;
             for reloc in relocations {
-                let idx = reloc.symbol_table_index.get() as usize;
-                if idx >= num_symbol_records {
-                    return Err(read_error!(
-                        label(),
-                        "the relocation at {:#x} names symbol {idx}, which the symbol table does not have",
-                        reloc.virtual_address.get()
-                    ));
+                max_idx = max_idx.max(reloc.symbol_table_index.get());
+            }
+            if (max_idx as usize) >= num_symbol_records {
+                for reloc in relocations {
+                    let idx = reloc.symbol_table_index.get() as usize;
+                    if idx >= num_symbol_records {
+                        return Err(read_error!(
+                            label(),
+                            "the relocation at {:#x} names symbol {idx}, which the symbol table does not have",
+                            reloc.virtual_address.get()
+                        ));
+                    }
                 }
             }
         }

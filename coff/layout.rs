@@ -228,7 +228,8 @@ pub(crate) fn layout<'a>(
         has_same_obj_dup: bool,
     }
     let shard_ids: [usize; SHARDS] = std::array::from_fn(|i| i);
-    let mut shard_results = parallel_map(&shard_ids, |&s| {
+    let total_intern_entries: usize = chunks.iter().flat_map(|c| c.iter()).map(Vec::len).sum();
+    let intern_shard = |s: usize| {
         let est: usize = chunks.iter().map(|c| c[s].len()).sum();
         let mut shard = InternShard {
             map: IdentityMap::with_capacity_and_hasher(est, IdentityBuildHasher::default()),
@@ -328,7 +329,12 @@ pub(crate) fn layout<'a>(
             }
         }
         shard
-    });
+    };
+    let mut shard_results: Vec<_> = if total_intern_entries < 2048 {
+        (0..SHARDS).map(intern_shard).collect()
+    } else {
+        parallel_map(&shard_ids, |&s| intern_shard(s))
+    };
     drop(chunks);
 
     if let Some((_, msg)) =
@@ -356,22 +362,31 @@ pub(crate) fn layout<'a>(
         let key_rows: Vec<_> =
             comdat_key_ids.iter_mut().map(|row| SyncUnsafeCell::from_mut(row)).collect();
         let shards = SyncUnsafeCell::from_mut(&mut shard_results);
-        parallel_for_range(SHARDS, 1, |lo, hi| {
-            for s in lo..hi {
-                // SAFETY: Each worker owns its range of shards exclusively.
-                let shard = unsafe { &mut *shards[s].get() };
-                let base = shard_base[s];
-                for id in shard.map.values_mut() {
-                    *id += base;
-                }
-                for &(oi, idx, is_comdat, local_id) in &shard.scatter {
-                    let row = if is_comdat { key_rows[oi as usize] } else { sym_rows[oi as usize] };
-                    // SAFETY: Each entry was emitted exactly once for this
-                    // (object, kind, index), so no other shard writes this cell.
-                    unsafe { *row[idx as usize].get() = base + local_id };
-                }
+        let scatter_shard = |s: usize| {
+            // SAFETY: Each worker owns its range of shards exclusively.
+            let shard = unsafe { &mut *shards[s].get() };
+            let base = shard_base[s];
+            for id in shard.map.values_mut() {
+                *id += base;
             }
-        });
+            for &(oi, idx, is_comdat, local_id) in &shard.scatter {
+                let row = if is_comdat { key_rows[oi as usize] } else { sym_rows[oi as usize] };
+                // SAFETY: Each entry was emitted exactly once for this
+                // (object, kind, index), so no other shard writes this cell.
+                unsafe { *row[idx as usize].get() = base + local_id };
+            }
+        };
+        if total_names < 2048 {
+            for s in 0..SHARDS {
+                scatter_shard(s);
+            }
+        } else {
+            parallel_for_range(SHARDS, 4, |lo, hi| {
+                for s in lo..hi {
+                    scatter_shard(s);
+                }
+            });
+        }
     }
 
     let mut names = Vec::with_capacity(total_names);

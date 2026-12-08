@@ -130,25 +130,29 @@ where
     }
 }
 
-/// Persistent work-stealing thread pool to avoid repeated OS thread creation
-/// (`CreateThread` / `ExitThread`) across dozens of parallel passes per link.
+/// Persistent work-stealing thread pool with lazy worker growth and selective
+/// wakeups so small links never spawn or wake idle workers, while large links
+/// scale smoothly up to `configured_threads()`.
 pub(crate) struct ThreadPool {
     job: std::sync::Mutex<()>,
     state: std::sync::Mutex<PoolState>,
+    done_lock: std::sync::Mutex<()>,
+    panic_lock: std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>>,
     wake_workers: std::sync::Condvar,
     wake_caller: std::sync::Condvar,
+    next: AtomicUsize,
+    active_workers: AtomicUsize,
     pub(crate) num_workers: usize,
 }
 
 struct PoolState {
     epoch: u64,
+    remaining_to_wake: usize,
+    spawned: usize,
     run_fn: Option<fn(*const (), usize, usize)>,
     ctx: usize,
     total: usize,
     chunk: usize,
-    next: std::sync::Arc<AtomicUsize>,
-    active_workers: usize,
-    panic_payload: Option<Box<dyn std::any::Any + Send>>,
 }
 
 thread_local! {
@@ -166,78 +170,88 @@ pub(crate) fn configured_threads() -> usize {
     })
 }
 
-/// Global persistent thread pool initialized once per process.
+fn try_spawn_pool_worker(pool: &'static ThreadPool, initial_seen_epoch: u64) -> bool {
+    std::thread::Builder::new()
+        .spawn(move || {
+            IN_POOL_WORKER.with(|f| f.set(true));
+            let mut seen_epoch = initial_seen_epoch;
+            loop {
+                let (run_fn, ctx, total, chunk) = {
+                    let mut st = pool.state.lock().unwrap();
+                    while st.epoch == seen_epoch || st.remaining_to_wake == 0 {
+                        st = pool.wake_workers.wait(st).unwrap();
+                    }
+                    seen_epoch = st.epoch;
+                    st.remaining_to_wake -= 1;
+                    (st.run_fn.unwrap(), st.ctx, st.total, st.chunk)
+                };
+                let result = std::panic::catch_unwind(|| {
+                    loop {
+                        let start = pool.next.fetch_add(chunk, Ordering::Relaxed);
+                        if start >= total {
+                            break;
+                        }
+                        let end = (start + chunk).min(total);
+                        run_fn(ctx as *const (), start, end);
+                    }
+                });
+                if let Err(payload) = result {
+                    pool.next.store(total, Ordering::Relaxed);
+                    let mut slot = pool.panic_lock.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(payload);
+                    }
+                }
+                if pool.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _done = pool.done_lock.lock().unwrap();
+                    pool.wake_caller.notify_one();
+                }
+            }
+        })
+        .is_ok()
+}
+
+/// Global persistent thread pool initialized once per process. Workers are
+/// spawned lazily on demand up to `configured_threads() - 1`.
 pub(crate) fn global_pool() -> &'static ThreadPool {
     static POOL: std::sync::OnceLock<&'static ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let num_workers = configured_threads().saturating_sub(1);
-        let pool: &'static ThreadPool = Box::leak(Box::new(ThreadPool {
+        Box::leak(Box::new(ThreadPool {
             job: std::sync::Mutex::new(()),
             state: std::sync::Mutex::new(PoolState {
                 epoch: 0,
+                remaining_to_wake: 0,
+                spawned: 0,
                 run_fn: None,
                 ctx: 0,
                 total: 0,
                 chunk: 1,
-                next: std::sync::Arc::new(AtomicUsize::new(0)),
-                active_workers: 0,
-                panic_payload: None,
             }),
+            done_lock: std::sync::Mutex::new(()),
+            panic_lock: std::sync::Mutex::new(None),
             wake_workers: std::sync::Condvar::new(),
             wake_caller: std::sync::Condvar::new(),
+            next: AtomicUsize::new(0),
+            active_workers: AtomicUsize::new(0),
             num_workers,
-        }));
-        for _ in 0..num_workers {
-            std::thread::spawn(move || {
-                IN_POOL_WORKER.with(|f| f.set(true));
-                let mut seen_epoch = 0u64;
-                loop {
-                    let (run_fn, ctx, total, chunk, next) = {
-                        let mut st = pool.state.lock().unwrap();
-                        while st.epoch == seen_epoch {
-                            st = pool.wake_workers.wait(st).unwrap();
-                        }
-                        seen_epoch = st.epoch;
-                        (st.run_fn.unwrap(), st.ctx, st.total, st.chunk, st.next.clone())
-                    };
-                    let result = std::panic::catch_unwind(|| {
-                        loop {
-                            let start = next.fetch_add(chunk, Ordering::Relaxed);
-                            if start >= total {
-                                break;
-                            }
-                            let end = (start + chunk).min(total);
-                            run_fn(ctx as *const (), start, end);
-                        }
-                    });
-                    let mut st = pool.state.lock().unwrap();
-                    if let Err(payload) = result {
-                        next.store(total, Ordering::Relaxed);
-                        if st.panic_payload.is_none() {
-                            st.panic_payload = Some(payload);
-                        }
-                    }
-                    st.active_workers -= 1;
-                    if st.active_workers == 0 {
-                        pool.wake_caller.notify_one();
-                    }
-                }
-            });
-        }
-        pool
+        }))
     })
 }
 
 /// Runs `f(start..end)` across disjoint sub-ranges of `0..total` concurrently
 /// on the persistent thread pool (falling back to inline execution if called
-/// recursively from inside a pool worker or when `total <= 1`).
+/// recursively from inside a pool worker or when work fits in one chunk).
 pub(crate) fn parallel_for_range<F: Fn(usize, usize) + Sync>(total: usize, chunk: usize, f: F) {
     if total == 0 {
         return;
     }
+    let chunk = chunk.max(1);
+    let num_tasks = total.div_ceil(chunk);
     let in_worker = IN_POOL_WORKER.with(|flag| flag.get());
     let pool = global_pool();
-    if total <= 1 || in_worker || pool.num_workers == 0 {
+    let need_workers = num_tasks.saturating_sub(1).min(pool.num_workers);
+    if need_workers == 0 || in_worker {
         f(0, total);
         return;
     }
@@ -248,24 +262,53 @@ pub(crate) fn parallel_for_range<F: Fn(usize, usize) + Sync>(total: usize, chunk
         f(start, end);
     }
     let job = pool.job.lock().unwrap();
-    let next = std::sync::Arc::new(AtomicUsize::new(0));
-    {
+    let actual_workers = {
         let mut st = pool.state.lock().unwrap();
-        st.run_fn = Some(trampoline::<F>);
-        st.ctx = (&f as *const F) as usize;
-        st.total = total;
-        st.chunk = chunk.max(1);
-        st.next = next.clone();
-        st.active_workers = pool.num_workers;
-        st.epoch += 1;
-        pool.wake_workers.notify_all();
+        let prev_epoch = st.epoch;
+        let existing = st.spawned;
+        let to_spawn = need_workers.saturating_sub(existing);
+        let mut spawned_now = 0usize;
+        for _ in 0..to_spawn {
+            if try_spawn_pool_worker(pool, prev_epoch) {
+                spawned_now += 1;
+            } else {
+                break;
+            }
+        }
+        st.spawned = existing + spawned_now;
+        let wake_existing = need_workers.min(existing);
+        let active = wake_existing + spawned_now;
+        if active > 0 {
+            pool.next.store(0, Ordering::Relaxed);
+            pool.active_workers.store(active, Ordering::Release);
+            st.run_fn = Some(trampoline::<F>);
+            st.ctx = (&f as *const F) as usize;
+            st.total = total;
+            st.chunk = chunk;
+            st.epoch = prev_epoch + 1;
+            st.remaining_to_wake = active;
+            if wake_existing > 0 {
+                if wake_existing * 2 >= existing {
+                    pool.wake_workers.notify_all();
+                } else {
+                    for _ in 0..wake_existing {
+                        pool.wake_workers.notify_one();
+                    }
+                }
+            }
+        }
+        active
+    };
+    if actual_workers == 0 {
+        drop(job);
+        f(0, total);
+        return;
     }
     // Treat recursive calls on the participating caller like calls on a worker.
     IN_POOL_WORKER.with(|flag| flag.set(true));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let chunk = chunk.max(1);
         loop {
-            let start = next.fetch_add(chunk, Ordering::Relaxed);
+            let start = pool.next.fetch_add(chunk, Ordering::Relaxed);
             if start >= total {
                 break;
             }
@@ -275,16 +318,22 @@ pub(crate) fn parallel_for_range<F: Fn(usize, usize) + Sync>(total: usize, chunk
     }));
     IN_POOL_WORKER.with(|flag| flag.set(false));
     if result.is_err() {
-        next.store(total, Ordering::Relaxed);
+        pool.next.store(total, Ordering::Relaxed);
     }
-    let mut st = pool.state.lock().unwrap();
-    while st.active_workers > 0 {
-        st = pool.wake_caller.wait(st).unwrap();
+    if pool.active_workers.load(Ordering::Acquire) != 0 {
+        let mut done = pool.done_lock.lock().unwrap();
+        while pool.active_workers.load(Ordering::Acquire) != 0 {
+            done = pool.wake_caller.wait(done).unwrap();
+        }
     }
-    let payload = st.panic_payload.take().or_else(|| result.err());
-    st.run_fn = None;
-    st.ctx = 0;
-    drop(st);
+    let worker_panic = pool.panic_lock.lock().unwrap().take();
+    let payload = worker_panic.or_else(|| result.err());
+    {
+        let mut st = pool.state.lock().unwrap();
+        st.run_fn = None;
+        st.ctx = 0;
+        st.remaining_to_wake = 0;
+    }
     drop(job);
     if let Some(payload) = payload {
         std::panic::resume_unwind(payload);

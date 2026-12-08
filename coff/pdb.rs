@@ -103,7 +103,15 @@ impl std::hash::Hasher for IdentityHasher {
     }
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.0 = i;
+        // Rotate past the 6 shard-selection bits (`i >> 58`) so hashbrown's
+        // top-7-bit H2 SIMD tag retains full entropy inside every shard.
+        self.0 = i.rotate_left(6);
+    }
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        // The low 64 bits pick the shard; use the independent high 64 bits
+        // for hashbrown's bucket index and H2 SIMD tag.
+        self.0 = (i >> 64) as u64;
     }
 }
 type IdentityBuildHasher = std::hash::BuildHasherDefault<IdentityHasher>;
@@ -290,7 +298,7 @@ pub fn type_records(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
 /// `LF_STRUCTURE` records at 0x1505 in its TPI, where a threshold of 0x1500
 /// had been sending them to the IPI 段階4-B-TPIROUTING).
 pub fn is_id_type(kind: u16) -> bool {
-    kind >= 0x1600
+    matches!(kind, 0x1601..=0x1607)
 }
 
 /// The merged TPI and IPI bodies, and for every input the map from an object's
@@ -446,23 +454,208 @@ type TypeShardsIndex = Vec<Vec<u32>>;
 type UniqueType = (u32, u32, usize);
 type TypeHashIndex = (Vec<u8>, usize, usize);
 
-#[derive(PartialEq, Eq)]
-struct HashedType<'a> {
-    hash: u64,
-    bytes: &'a [u8],
-}
-
-impl std::hash::Hash for HashedType<'_> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
-    }
-}
-
 fn remember_function_type(ft: &mut FastMap<u32, u32>, kind: u16, pos: usize, record: &[u8]) {
     if matches!(kind, 0x1601 | 0x1602)
         && let Some(ty) = record.get(8..12)
     {
         ft.insert(0x1000 + pos as u32, u32::from_le_bytes(ty.try_into().unwrap()));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GhashItem128 {
+    oi_ipi: u32,
+    pos: u32,
+    hash: u128,
+}
+
+type GhashBuckets128 = [Vec<GhashItem128>; GHASH_SHARDS];
+
+/// Computes deterministic graph-aware 128-bit structural hashes for every kept
+/// type record of an object that lacks `.debug$H`, substituting each referenced
+/// local TypeIndex with the referenced record's canonical 128-bit hash.
+fn compute_object_type_hashes(oi: usize, records: &[&[u8]], keep: &[bool]) -> Vec<u128> {
+    let n = records.len();
+    let mut hashes = vec![0u128; n];
+    // 0 = unvisited, 1 = in progress (cycle guard), 2 = computed.
+    let mut state = vec![0u8; n];
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
+    for pos in 0..n {
+        if !keep.get(pos).copied().unwrap_or(false) || state[pos] == 2 {
+            continue;
+        }
+        if let Some(h) = hash_type_record_if_ready(records[pos], &hashes, &state, &mut buf) {
+            hashes[pos] = h;
+            state[pos] = 2;
+            continue;
+        }
+        // Rare path: out-of-order reference or kept record citing an uncomputed record.
+        stack.clear();
+        stack.push((pos, false));
+        while let Some((cur, expanded)) = stack.pop() {
+            if state[cur] == 2 {
+                continue;
+            }
+            if expanded {
+                hashes[cur] =
+                    hash_type_record_force(oi, records[cur], cur, &hashes, &state, &mut buf);
+                state[cur] = 2;
+                continue;
+            }
+            if state[cur] == 1 {
+                continue;
+            }
+            state[cur] = 1;
+            stack.push((cur, true));
+            let rec = records[cur];
+            visit_type_refs(rec, |at, _want_ipi| {
+                if at + 4 > rec.len() {
+                    return;
+                }
+                let cited = u32::from_le_bytes([rec[at], rec[at + 1], rec[at + 2], rec[at + 3]]);
+                if cited >= 0x1000 {
+                    let target = cited as usize - 0x1000;
+                    if target < n && state[target] == 0 {
+                        stack.push((target, false));
+                    }
+                }
+            });
+        }
+    }
+    hashes
+}
+
+#[inline]
+fn hash_type_record_if_ready(
+    record: &[u8],
+    hashes: &[u128],
+    state: &[u8],
+    buf: &mut Vec<u8>,
+) -> Option<u128> {
+    buf.clear();
+    let mut cursor = 0usize;
+    let mut missing = false;
+    visit_type_refs(record, |at, _want_ipi| {
+        if missing || at + 4 > record.len() || at < cursor {
+            return;
+        }
+        let cited =
+            u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]]);
+        if cited < 0x1000 {
+            return;
+        }
+        let target = cited as usize - 0x1000;
+        if target >= hashes.len() {
+            return;
+        }
+        if state[target] != 2 {
+            missing = true;
+            return;
+        }
+        buf.extend_from_slice(&record[cursor..at]);
+        buf.extend_from_slice(&hashes[target].to_le_bytes());
+        cursor = at + 4;
+    });
+    if missing {
+        return None;
+    }
+    if cursor == 0 {
+        return Some(xxh3::xxh3_128(record));
+    }
+    buf.extend_from_slice(&record[cursor..]);
+    Some(xxh3::xxh3_128(buf))
+}
+
+fn hash_type_record_force(
+    oi: usize,
+    record: &[u8],
+    cur: usize,
+    hashes: &[u128],
+    state: &[u8],
+    buf: &mut Vec<u8>,
+) -> u128 {
+    buf.clear();
+    let mut cursor = 0usize;
+    visit_type_refs(record, |at, _want_ipi| {
+        if at + 4 > record.len() || at < cursor {
+            return;
+        }
+        let cited =
+            u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]]);
+        if cited < 0x1000 {
+            return;
+        }
+        let target = cited as usize - 0x1000;
+        if target >= hashes.len() {
+            return;
+        }
+        buf.extend_from_slice(&record[cursor..at]);
+        if state[target] == 2 {
+            buf.extend_from_slice(&hashes[target].to_le_bytes());
+        } else {
+            // Cyclic or unresolved edge: mix object identity and local indices
+            // so cyclic graphs never merge across distinct objects.
+            buf.extend_from_slice(&[0xff, 0xfe, 0xfd, 0xfc]);
+            buf.extend_from_slice(&(oi as u32).to_le_bytes());
+            buf.extend_from_slice(&(cur as u32).to_le_bytes());
+            buf.extend_from_slice(&cited.to_le_bytes());
+        }
+        cursor = at + 4;
+    });
+    if cursor == 0 {
+        return xxh3::xxh3_128(record);
+    }
+    buf.extend_from_slice(&record[cursor..]);
+    xxh3::xxh3_128(buf)
+}
+
+fn dedup_type_shards_128(
+    chunks: &[GhashBuckets128],
+    maps: &mut [Vec<(bool, u32)>],
+    parallel: bool,
+) -> (TypeShards, TypeShards) {
+    let map_ptrs: Vec<usize> = maps.iter_mut().map(|row| row.as_mut_ptr() as usize).collect();
+    let shard = |s: usize| {
+        let total: usize = chunks.iter().map(|c| c[s].len()).sum();
+        if total == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let est = (total / 4).max(64);
+        let mut seen_tpi: IdentityMap<u128, u32> =
+            IdentityMap::with_capacity_and_hasher(est, IdentityBuildHasher::default());
+        let mut seen_ipi: IdentityMap<u128, u32> =
+            IdentityMap::with_capacity_and_hasher(est / 4, IdentityBuildHasher::default());
+        let mut tpi = Vec::new();
+        let mut ipi = Vec::new();
+        for chunk in chunks {
+            for &item in &chunk[s] {
+                let is_ipi = item.oi_ipi >> 31 != 0;
+                let oi = item.oi_ipi & 0x7fff_ffff;
+                let (seen, unique) =
+                    if is_ipi { (&mut seen_ipi, &mut ipi) } else { (&mut seen_tpi, &mut tpi) };
+                let local_id = *seen.entry(item.hash).or_insert_with(|| {
+                    let id = unique.len();
+                    assert!(id < (1 << GHASH_SHARD_SHIFT));
+                    unique.push((oi, item.pos));
+                    id as u32
+                });
+                let tagged = ((s as u32) << GHASH_SHARD_SHIFT) | local_id;
+                // SAFETY: Each kept (oi, pos) occurs in exactly one bucket.
+                unsafe {
+                    (map_ptrs[oi as usize] as *mut (bool, u32))
+                        .add(item.pos as usize)
+                        .write((is_ipi, tagged));
+                }
+            }
+        }
+        (tpi, ipi)
+    };
+    if parallel {
+        let out = crate::parallel::par_inputs(GHASH_SHARDS, shard);
+        out.into_iter().unzip()
+    } else {
+        (0..GHASH_SHARDS).map(shard).unzip()
     }
 }
 
@@ -511,7 +704,8 @@ fn dedup_type_shards<K: Eq + std::hash::Hash>(
         (tpi, ipi)
     };
     if parallel {
-        pdb_pool().install(|| (0..GHASH_SHARDS).into_par_iter().map(shard).unzip())
+        let out = crate::parallel::par_inputs(GHASH_SHARDS, shard);
+        out.into_iter().unzip()
     } else {
         (0..GHASH_SHARDS).map(shard).unzip()
     }
@@ -580,7 +774,7 @@ fn merge_type_shards(
         (ranges, entries, bytes)
     };
     let chunks: Vec<_> = if partitions > 1 {
-        pdb_pool().install(|| (0..partitions).into_par_iter().map(bucket_objects).collect())
+        crate::parallel::par_inputs(partitions, bucket_objects)
     } else {
         vec![bucket_objects(0)]
     };
@@ -621,7 +815,21 @@ fn merge_type_shards(
         }
     };
     if partitions > 1 {
-        pdb_pool().install(|| jobs.into_par_iter().for_each(write_chunk));
+        let jobs_cell: Vec<std::cell::UnsafeCell<Option<WriteChunk<'_>>>> =
+            jobs.into_iter().map(|j| std::cell::UnsafeCell::new(Some(j))).collect();
+        let jobs_ptr = jobs_cell.as_ptr() as usize;
+        crate::parallel::parallel_for_range(partitions, 1, |lo, hi| {
+            for i in lo..hi {
+                // SAFETY: Each index `i` is claimed by exactly one worker.
+                let job = unsafe {
+                    (*(*(jobs_ptr as *const std::cell::UnsafeCell<Option<WriteChunk<'_>>>).add(i))
+                        .get())
+                    .take()
+                    .unwrap()
+                };
+                write_chunk(job);
+            }
+        });
     } else {
         jobs.into_iter().for_each(write_chunk);
     }
@@ -686,11 +894,12 @@ fn materialize_stream(
     let copy = |job: CopyChunk<'_>| {
         let mut framed = true;
         let base = job.unique[0].2;
+        let mut scratch: Vec<(usize, bool)> = Vec::new();
         for (i, &(oi, pos, off)) in job.unique.iter().enumerate() {
             let src = records[oi as usize][pos as usize];
             let start = off - base;
             let dst = job.bytes[start..start + src.len()].write_copy_of_slice(src);
-            rewrite_type_record(dst, &maps[oi as usize]);
+            rewrite_type_record_with_scratch(dst, &maps[oi as usize], &mut scratch);
             if all_aligned_4 {
                 let len = 2 + usize::from(u16::from_le_bytes([dst[0], dst[1]]));
                 if len >= 4 && len.next_multiple_of(4) == dst.len() {
@@ -704,7 +913,26 @@ fn materialize_stream(
         framed
     };
     let framed = if jobs.len() > 1 {
-        pdb_pool().install(|| jobs.into_par_iter().map(copy).reduce(|| true, |a, b| a && b))
+        let job_count = jobs.len();
+        let jobs_cell: Vec<std::cell::UnsafeCell<Option<CopyChunk<'_>>>> =
+            jobs.into_iter().map(|j| std::cell::UnsafeCell::new(Some(j))).collect();
+        let jobs_ptr = jobs_cell.as_ptr() as usize;
+        let all_framed = std::sync::atomic::AtomicBool::new(true);
+        crate::parallel::parallel_for_range(job_count, 1, |lo, hi| {
+            for i in lo..hi {
+                // SAFETY: Each index `i` is claimed by exactly one worker.
+                let job = unsafe {
+                    (*(*(jobs_ptr as *const std::cell::UnsafeCell<Option<CopyChunk<'_>>>).add(i))
+                        .get())
+                    .take()
+                    .unwrap()
+                };
+                if !copy(job) {
+                    all_framed.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+        all_framed.load(std::sync::atomic::Ordering::Relaxed)
     } else {
         copy(jobs.pop().unwrap())
     };
@@ -739,178 +967,274 @@ fn merge_types_ghash_with_workers(
     keep: &[Vec<bool>],
     workers: usize,
 ) -> TypeStreams {
-    if !ghashes.iter().any(Option::is_some) {
-        return merge_types_pruned_flags(records, keep);
-    }
-
     let num_inputs = records.len();
     assert!(num_inputs <= 1 << 31);
     let hashes_for = |oi| ghashes.get(oi).copied().flatten();
     let kept = |oi: usize| keep.get(oi).map_or(&[][..], Vec::as_slice);
+    let has_any_ghash = ghashes.iter().any(Option::is_some);
     let fallback_inputs: Vec<_> = (0..num_inputs)
         .filter(|&oi| {
             hashes_for(oi).is_none() && kept(oi).iter().take(records[oi].len()).any(|&flag| flag)
         })
         .collect();
-    let parallel_fallback = workers > 1 && fallback_inputs.len() >= 2;
+    let total_kept_fallback: usize = fallback_inputs
+        .iter()
+        .map(|&oi| kept(oi).iter().take(records[oi].len()).filter(|&&f| f).count())
+        .sum();
+    let use_parallel_fallback = workers > 1 && total_kept_fallback >= 1024;
 
     let allocate_row = |input: &Vec<&[u8]>| vec![(false, 0); input.len()];
-    let mut maps: Vec<_> = if workers > 1 && num_inputs >= 32 {
-        pdb_pool().install(|| records.par_iter().with_min_len(16).map(allocate_row).collect())
+    let mut maps: Vec<_> = if workers > 1 && num_inputs >= 64 {
+        crate::parallel::parallel_map(records, allocate_row)
     } else {
         records.iter().map(allocate_row).collect()
     };
     let mut function_types = vec![FastMap::default(); num_inputs];
 
-    // Pass 1A: Contiguous input chunks preserve canonical (object, position)
-    // order in every shard. Collect function IDs during the same record walk.
-    let chunks = if num_inputs < 64 && !parallel_fallback {
-        1
-    } else {
-        workers.min(GHASH_SHARDS).min(num_inputs).max(1)
-    };
-    let chunk_size = num_inputs.div_ceil(chunks).max(1);
-    let bucket_inputs = |(c, rows): (usize, &mut [FastMap<u32, u32>])| {
-        let lo = c * chunk_size;
-        let mut ghash: GhashBuckets = std::array::from_fn(|_| Vec::new());
-        let mut fallback: GhashBuckets = std::array::from_fn(|_| Vec::new());
-        for (i, ft) in rows.iter_mut().enumerate() {
-            let oi = lo + i;
-            let (hashes, buckets) = match hashes_for(oi) {
-                Some(bytes) => (Some(bytes.as_chunks::<8>().0), &mut ghash),
-                None if parallel_fallback => (None, &mut fallback),
-                None => continue,
-            };
-            for (pos, (&record, &flag)) in records[oi].iter().zip(kept(oi)).enumerate() {
-                if !flag {
-                    continue;
-                }
-                let kind = u16::from_le_bytes([record[2], record[3]]);
-                remember_function_type(ft, kind, pos, record);
-                let ghash =
-                    hashes.map_or_else(|| xxh3::xxh3_64(record), |h| u64::from_le_bytes(h[pos]));
-                let oi_ipi = oi as u32 | (u32::from(is_id_type(kind)) << 31);
-                buckets[(ghash >> 58) as usize].push(GhashItem { oi_ipi, pos: pos as u32, ghash });
-            }
-        }
-        (ghash, fallback)
-    };
-    let (ghash, fallback): (Vec<_>, Vec<_>) = if chunk_size < num_inputs {
-        pdb_pool().install(|| {
-            function_types.par_chunks_mut(chunk_size).enumerate().map(bucket_inputs).unzip()
-        })
-    } else {
-        function_types.chunks_mut(chunk_size).enumerate().map(bucket_inputs).unzip()
-    };
+    let mut unique_tpi: Vec<UniqueType> = Vec::new();
+    let mut unique_ipi: Vec<UniqueType> = Vec::new();
+    let mut tpi_bytes = 0usize;
+    let mut ipi_bytes = 0usize;
 
-    // Pass 1B: Assign shard-local indices in first-appearance order.
-    let parallel_ghash =
-        workers > 1 && ghash.iter().flat_map(|c| c.iter()).map(Vec::len).sum::<usize>() >= 1024;
-    let (shard_tpi, shard_ipi) =
-        dedup_type_shards(&ghash, &mut maps, parallel_ghash, |hash, _, _| hash);
-    drop(ghash);
-
-    // Pass 2: Restore object/record order and assign the final stream offsets.
-    let merge = |tpi: &TypeShards, ipi: &TypeShards| {
-        let tpi = || merge_type_shards(tpi, records, workers);
-        let ipi = || merge_type_shards(ipi, records, workers);
-        if workers > 1 && num_inputs >= 4 {
-            pdb_pool().install(|| rayon::join(tpi, ipi))
+    // Pass 1..3 for compiler-supplied `.debug$H` inputs (when present).
+    if has_any_ghash {
+        let chunks = if num_inputs < 64 {
+            1
         } else {
-            (tpi(), ipi())
-        }
-    };
-    let (
-        (mut unique_tpi, tpi_to_global, mut tpi_bytes),
-        (mut unique_ipi, ipi_to_global, mut ipi_bytes),
-    ) = merge(&shard_tpi, &shard_ipi);
-    drop((shard_tpi, shard_ipi));
+            workers.min(GHASH_SHARDS).min(num_inputs).max(1)
+        };
+        let chunk_size = num_inputs.div_ceil(chunks).max(1);
+        let ft_ptr = function_types.as_mut_ptr() as usize;
+        let bucket_ghash_chunk = |c: usize| {
+            let lo = c * chunk_size;
+            let hi = (lo + chunk_size).min(num_inputs);
+            let mut ghash: GhashBuckets = std::array::from_fn(|_| Vec::new());
+            for oi in lo..hi {
+                let Some(bytes) = hashes_for(oi) else { continue };
+                // SAFETY: Each chunk `c` owns disjoint `lo..hi` in `function_types`.
+                let ft = unsafe { &mut *(ft_ptr as *mut FastMap<u32, u32>).add(oi) };
+                let hashes = bytes.as_chunks::<8>().0;
+                for (pos, (&record, &flag)) in records[oi].iter().zip(kept(oi)).enumerate() {
+                    if !flag {
+                        continue;
+                    }
+                    let kind = u16::from_le_bytes([record[2], record[3]]);
+                    remember_function_type(ft, kind, pos, record);
+                    let g = u64::from_le_bytes(hashes[pos]);
+                    let oi_ipi = oi as u32 | (u32::from(is_id_type(kind)) << 31);
+                    ghash[(g >> 58) as usize].push(GhashItem {
+                        oi_ipi,
+                        pos: pos as u32,
+                        ghash: g,
+                    });
+                }
+            }
+            ghash
+        };
+        let ghash: Vec<GhashBuckets> = if workers > 1 && chunks > 1 {
+            crate::parallel::par_inputs(chunks, bucket_ghash_chunk)
+        } else {
+            (0..chunks).map(bucket_ghash_chunk).collect()
+        };
+        let parallel_ghash =
+            workers > 1 && ghash.iter().flat_map(|c| c.iter()).map(Vec::len).sum::<usize>() >= 1024;
+        let (shard_tpi, shard_ipi) =
+            dedup_type_shards(&ghash, &mut maps, parallel_ghash, |hash, _, _| hash);
+        drop(ghash);
 
-    // Pass 3: Translate tags without rereading the records.
-    let resolve_row = |row: &mut [(bool, u32)],
-                       oi,
-                       tpi: (&TypeShardsIndex, u32),
-                       ipi: (&TypeShardsIndex, u32)| {
-        for (slot, &flag) in row.iter_mut().zip(kept(oi)) {
-            if flag {
-                let (is_ipi, tag) = *slot;
-                let shard = (tag >> GHASH_SHARD_SHIFT) as usize;
-                let local = (tag & GHASH_LOCAL_MASK) as usize;
-                let (indices, base) = if is_ipi { ipi } else { tpi };
-                *slot = (is_ipi, indices[shard][local] + base);
+        let (u_tpi, tpi_to_global, t_bytes) = merge_type_shards(&shard_tpi, records, workers);
+        let (u_ipi, ipi_to_global, i_bytes) = merge_type_shards(&shard_ipi, records, workers);
+        drop((shard_tpi, shard_ipi));
+
+        let resolve_ghash_oi = |oi: usize, row: &mut [(bool, u32)]| {
+            if hashes_for(oi).is_some() {
+                for (slot, &flag) in row.iter_mut().zip(kept(oi)) {
+                    if flag {
+                        let (is_ipi, tag) = *slot;
+                        let shard = (tag >> GHASH_SHARD_SHIFT) as usize;
+                        let local = (tag & GHASH_LOCAL_MASK) as usize;
+                        let indices = if is_ipi { &ipi_to_global } else { &tpi_to_global };
+                        *slot = (is_ipi, indices[shard][local]);
+                    }
+                }
+            }
+        };
+        if workers > 1 && num_inputs >= 16 {
+            let maps_ptr = maps.as_mut_ptr() as usize;
+            crate::parallel::parallel_for_range(num_inputs, 8, |lo, hi| {
+                for oi in lo..hi {
+                    // SAFETY: Disjoint `oi` rows in `maps`.
+                    let row = unsafe { &mut *(maps_ptr as *mut Vec<(bool, u32)>).add(oi) };
+                    resolve_ghash_oi(oi, row);
+                }
+            });
+        } else {
+            for (oi, row) in maps.iter_mut().enumerate() {
+                resolve_ghash_oi(oi, row);
             }
         }
-    };
-    let resolve_ghash = |(oi, row): (usize, &mut Vec<(bool, u32)>)| {
-        if hashes_for(oi).is_some() {
-            resolve_row(row, oi, (&tpi_to_global, 0), (&ipi_to_global, 0));
-        }
-    };
-    if workers > 1 && num_inputs >= 4 {
-        pdb_pool().install(|| maps.par_iter_mut().enumerate().for_each(resolve_ghash));
-    } else {
-        maps.iter_mut().enumerate().for_each(resolve_ghash);
+        unique_tpi = u_tpi;
+        unique_ipi = u_ipi;
+        tpi_bytes = t_bytes;
+        ipi_bytes = i_bytes;
     }
-    drop((tpi_to_global, ipi_to_global));
 
-    // The fallback domain matches records by bytes and appends its canonical
-    // records after all GHASH records.
-    if parallel_fallback {
-        let (shard_tpi, shard_ipi) =
-            dedup_type_shards(&fallback, &mut maps, true, |hash, oi, pos| HashedType {
-                hash,
-                bytes: records[oi][pos],
+    // Graph-aware structural deduplication for inputs without `.debug$H`.
+    // Computes canonical 128-bit hashes in parallel per object so identical
+    // types with different local TypeIndices deduplicate cleanly and distinct
+    // types with colliding raw local indices are never mismerged.
+    if !fallback_inputs.is_empty() {
+        let fb_count = fallback_inputs.len();
+        let fb_chunks = if !use_parallel_fallback || fb_count < 2 {
+            1
+        } else {
+            workers.min(GHASH_SHARDS).min(fb_count).max(1)
+        };
+        let fb_chunk_size = fb_count.div_ceil(fb_chunks).max(1);
+        let ft_ptr = function_types.as_mut_ptr() as usize;
+        // Compute graph-aware 128-bit hashes per fallback object in parallel
+        // with LPT scheduling (largest objects first) to avoid tail stalls.
+        let per_obj_hashes: Vec<Vec<u128>> = if use_parallel_fallback && fb_count >= 2 {
+            let mut order: Vec<usize> = (0..fb_count).collect();
+            order.sort_unstable_by(|&a, &b| {
+                records[fallback_inputs[b]].len().cmp(&records[fallback_inputs[a]].len())
             });
-        drop(fallback);
-        let ((tpi, tpi_indices, tpi_size), (ipi, ipi_indices, ipi_size)) =
-            merge(&shard_tpi, &shard_ipi);
-        let tpi_indices = (&tpi_indices, unique_tpi.len() as u32);
-        let ipi_indices = (&ipi_indices, unique_ipi.len() as u32);
-        pdb_pool().install(|| {
-            maps.par_iter_mut().enumerate().for_each(|(oi, row)| {
-                if hashes_for(oi).is_none() {
-                    resolve_row(row, oi, tpi_indices, ipi_indices);
+            let mut out: Vec<std::mem::MaybeUninit<Vec<u128>>> = Vec::with_capacity(fb_count);
+            // SAFETY: `MaybeUninit<Vec<u128>>` needs no initialization.
+            unsafe {
+                out.set_len(fb_count);
+            }
+            let out_ptr = out.as_mut_ptr() as usize;
+            crate::parallel::parallel_for_range(fb_count, 1, |lo, hi| {
+                for &idx in &order[lo..hi] {
+                    let oi = fallback_inputs[idx];
+                    let val = compute_object_type_hashes(oi, &records[oi], kept(oi));
+                    // SAFETY: `order` is a permutation of `0..fb_count`, so `idx` is unique.
+                    unsafe {
+                        (*(out_ptr as *mut std::mem::MaybeUninit<Vec<u128>>).add(idx)).write(val);
+                    }
                 }
             });
-        });
-        unique_tpi.extend(tpi.into_iter().map(|(oi, pos, off)| (oi, pos, off + tpi_bytes)));
-        unique_ipi.extend(ipi.into_iter().map(|(oi, pos, off)| (oi, pos, off + ipi_bytes)));
-        tpi_bytes += tpi_size;
-        ipi_bytes += ipi_size;
-    } else {
-        let mut seen: FastMap<(bool, &[u8]), u32> = FastMap::default();
-        for oi in fallback_inputs {
-            for (pos, (&record, &flag)) in records[oi].iter().zip(kept(oi)).enumerate() {
-                if !flag {
-                    continue;
+            // SAFETY: Every slot `0..fb_count` was written exactly once.
+            unsafe {
+                let mut md = std::mem::ManuallyDrop::new(out);
+                Vec::from_raw_parts(md.as_mut_ptr().cast::<Vec<u128>>(), md.len(), md.capacity())
+            }
+        } else {
+            fallback_inputs
+                .iter()
+                .map(|&oi| compute_object_type_hashes(oi, &records[oi], kept(oi)))
+                .collect()
+        };
+        if use_parallel_fallback {
+            let bucket_fb_chunk = |c: usize| {
+                let lo = c * fb_chunk_size;
+                let hi = (lo + fb_chunk_size).min(fb_count);
+                let mut buckets: GhashBuckets128 = std::array::from_fn(|_| Vec::new());
+                for idx in lo..hi {
+                    let oi = fallback_inputs[idx];
+                    // SAFETY: Each fallback `oi` is distinct across chunks.
+                    let ft = unsafe { &mut *(ft_ptr as *mut FastMap<u32, u32>).add(oi) };
+                    let hashes = &per_obj_hashes[idx];
+                    for (pos, (&record, &flag)) in records[oi].iter().zip(kept(oi)).enumerate() {
+                        if !flag {
+                            continue;
+                        }
+                        let kind = u16::from_le_bytes([record[2], record[3]]);
+                        remember_function_type(ft, kind, pos, record);
+                        let hash = hashes[pos];
+                        let oi_ipi = oi as u32 | (u32::from(is_id_type(kind)) << 31);
+                        let shard = ((hash as u64) >> 58) as usize;
+                        buckets[shard].push(GhashItem128 { oi_ipi, pos: pos as u32, hash });
+                    }
                 }
-                let kind = u16::from_le_bytes([record[2], record[3]]);
-                remember_function_type(&mut function_types[oi], kind, pos, record);
-                let ipi = is_id_type(kind);
-                let index = *seen.entry((ipi, record)).or_insert_with(|| {
-                    let (unique, bytes) = if ipi {
-                        (&mut unique_ipi, &mut ipi_bytes)
-                    } else {
-                        (&mut unique_tpi, &mut tpi_bytes)
-                    };
-                    let next = 0x1000 + unique.len() as u32;
-                    unique.push((oi as u32, pos as u32, *bytes));
-                    *bytes += record.len();
-                    next
-                });
-                maps[oi][pos] = (ipi, index);
+                buckets
+            };
+            let fb_bucketed: Vec<GhashBuckets128> = if fb_chunks > 1 {
+                crate::parallel::par_inputs(fb_chunks, bucket_fb_chunk)
+            } else {
+                vec![bucket_fb_chunk(0)]
+            };
+            drop(per_obj_hashes);
+            let (shard_tpi, shard_ipi) = dedup_type_shards_128(&fb_bucketed, &mut maps, true);
+            drop(fb_bucketed);
+            let (tpi, tpi_to_global, tpi_size) = merge_type_shards(&shard_tpi, records, workers);
+            let (ipi, ipi_to_global, ipi_size) = merge_type_shards(&shard_ipi, records, workers);
+            drop((shard_tpi, shard_ipi));
+            let tpi_base = unique_tpi.len() as u32;
+            let ipi_base = unique_ipi.len() as u32;
+            let maps_ptr = maps.as_mut_ptr() as usize;
+            crate::parallel::parallel_for_range(fb_count, 8, |lo, hi| {
+                for idx in lo..hi {
+                    let oi = fallback_inputs[idx];
+                    // SAFETY: Each `oi` in `fallback_inputs` is unique.
+                    let row = unsafe { &mut *(maps_ptr as *mut Vec<(bool, u32)>).add(oi) };
+                    for (slot, &flag) in row.iter_mut().zip(kept(oi)) {
+                        if flag {
+                            let (is_ipi, tag) = *slot;
+                            let shard = (tag >> GHASH_SHARD_SHIFT) as usize;
+                            let local = (tag & GHASH_LOCAL_MASK) as usize;
+                            let (indices, base) = if is_ipi {
+                                (&ipi_to_global, ipi_base)
+                            } else {
+                                (&tpi_to_global, tpi_base)
+                            };
+                            *slot = (is_ipi, indices[shard][local] + base);
+                        }
+                    }
+                }
+            });
+            if unique_tpi.is_empty() {
+                unique_tpi = tpi;
+            } else {
+                unique_tpi.extend(tpi.into_iter().map(|(oi, pos, off)| (oi, pos, off + tpi_bytes)));
+            }
+            if unique_ipi.is_empty() {
+                unique_ipi = ipi;
+            } else {
+                unique_ipi.extend(ipi.into_iter().map(|(oi, pos, off)| (oi, pos, off + ipi_bytes)));
+            }
+            tpi_bytes += tpi_size;
+            ipi_bytes += ipi_size;
+        } else {
+            let mut seen_tpi: IdentityMap<u128, u32> = IdentityMap::with_capacity_and_hasher(
+                total_kept_fallback,
+                IdentityBuildHasher::default(),
+            );
+            let mut seen_ipi: IdentityMap<u128, u32> = IdentityMap::with_capacity_and_hasher(
+                total_kept_fallback / 4,
+                IdentityBuildHasher::default(),
+            );
+            for (idx, &oi) in fallback_inputs.iter().enumerate() {
+                let hashes = &per_obj_hashes[idx];
+                for (pos, (&record, &flag)) in records[oi].iter().zip(kept(oi)).enumerate() {
+                    if !flag {
+                        continue;
+                    }
+                    let kind = u16::from_le_bytes([record[2], record[3]]);
+                    remember_function_type(&mut function_types[oi], kind, pos, record);
+                    let ipi = is_id_type(kind);
+                    let seen = if ipi { &mut seen_ipi } else { &mut seen_tpi };
+                    let index = *seen.entry(hashes[pos]).or_insert_with(|| {
+                        let (unique, bytes) = if ipi {
+                            (&mut unique_ipi, &mut ipi_bytes)
+                        } else {
+                            (&mut unique_tpi, &mut tpi_bytes)
+                        };
+                        let next = 0x1000 + unique.len() as u32;
+                        unique.push((oi as u32, pos as u32, *bytes));
+                        *bytes += record.len();
+                        next
+                    });
+                    maps[oi][pos] = (ipi, index);
+                }
             }
         }
     }
 
     // Pass 4: Hash rewritten bytes while materializing the stream bodies.
-    let tpi = || materialize_stream(&unique_tpi, tpi_bytes, records, &maps, workers);
-    let ipi = || materialize_stream(&unique_ipi, ipi_bytes, records, &maps, workers);
-    let ((tpi, tpi_hash), (ipi, ipi_hash)) = if workers > 1 && tpi_bytes > 0 && ipi_bytes > 0 {
-        pdb_pool().install(|| rayon::join(tpi, ipi))
-    } else {
-        (tpi(), ipi())
-    };
+    let (tpi, tpi_hash) = materialize_stream(&unique_tpi, tpi_bytes, records, &maps, workers);
+    let (ipi, ipi_hash) = materialize_stream(&unique_ipi, ipi_bytes, records, &maps, workers);
     let tpi_end = if unique_tpi.is_empty() { 0 } else { 0x1000 + unique_tpi.len() as u32 };
     let ipi_end = if unique_ipi.is_empty() { 0 } else { 0x1000 + unique_ipi.len() as u32 };
     if std::env::var_os("MOLD_PDB_PARTS").is_some() {
@@ -1028,34 +1352,24 @@ pub fn merge_types_pruned_flags(records: &[Vec<&[u8]>], keep: &[Vec<bool>]) -> T
 /// cited the pointer record *itself* because we rewrote the attributes word
 /// instead (段階3-RUSTPDB, found on the same `.rcgu.o` through both linkers:
 /// lld rewrote `record[4]` from `0x1001` to `0x1000`, we left it).
-fn rewrite_type_record(record: &mut [u8], map: &[(bool, u32)]) {
+/// Visits every `(offset, want_ipi)` type-index field inside a CodeView type or ID record.
+pub(crate) fn visit_type_refs(record: &[u8], mut f: impl FnMut(usize, bool)) {
+    if record.len() < 4 {
+        return;
+    }
     let word = |record: &[u8], at: usize| -> Option<u32> {
         if at + 4 > record.len() {
             return None;
         }
         Some(u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]]))
     };
-    let cite = |record: &mut [u8], at: usize, want_ipi: bool| {
-        let Some(cited) = word(record, at) else { return };
-        if cited < 0x1000 {
-            return; // A primitive type: no rewriting.
-        }
-        let Some(&(ipi, merged)) = map.get(cited as usize - 0x1000) else { return };
-        if ipi != want_ipi {
-            return;
-        }
-        record[at..at + 4].copy_from_slice(&merged.to_le_bytes());
-    };
-    // An encoded integer (LF_NUMERIC family): two bytes of leaf plus a fixed
-    // payload, the sizes from `getEncodedIntegerLength`. None means the walk
-    // runs past the record, which stops it rather than guessing.
     let encoded_length = |record: &[u8], at: usize| -> Option<usize> {
         if at + 2 > record.len() {
             return None;
         }
         let leaf = u16::from_le_bytes([record[at], record[at + 1]]);
         if leaf < 0x8000 {
-            return Some(2); // A plain value.
+            return Some(2);
         }
         const SIZES: [usize; 11] = [1, 2, 2, 4, 4, 4, 8, 10, 16, 8, 8];
         let payload = *SIZES.get(usize::from(leaf - 0x8000))?;
@@ -1066,106 +1380,82 @@ fn rewrite_type_record(record: &mut [u8], map: &[(bool, u32)]) {
     };
     let name_length = |record: &[u8], at: usize| -> Option<usize> {
         let rest = record.get(at..)?;
-        let end = rest.iter().position(|byte| *byte == 0)?;
-        Some(end + 1)
+        let (head, _) = mold_common::bytes::split_once(rest, 0)?;
+        Some(head.len() + 1)
     };
     let is_introducing_virtual = |attrs: u16| matches!((attrs & 0x1c) >> 2, 4 | 6);
     let kind = u16::from_le_bytes([record[2], record[3]]);
     match kind {
-        // LF_MODIFIER: the type it qualifies, then the const/volatile bits.
-        0x1001 => cite(record, 4, false),
-        // LF_POINTER: the referent first and the attributes word after it
-        // (content 0 and 4). A member pointer -- mode 2 or 3 out of bits 5..7
-        // of the attributes -- names its class in the word after them.
+        0x1001 => f(4, false),
         0x1002 => {
-            cite(record, 4, false);
+            f(4, false);
             if let Some(attributes) = word(record, 8)
                 && matches!((attributes >> 5) & 0x7, 2 | 3)
             {
-                cite(record, 12, false);
+                f(12, false);
             }
         }
-        // LF_PROCEDURE: return type, convention and count, argument list.
         0x1008 => {
-            cite(record, 4, false);
-            cite(record, 12, false);
+            f(4, false);
+            f(12, false);
         }
-        // LF_MFUNCTION: return, class and `this` pointer types, then after the
-        // convention bytes the argument list.
         0x1009 => {
-            cite(record, 4, false);
-            cite(record, 8, false);
-            cite(record, 12, false);
-            cite(record, 20, false);
+            f(4, false);
+            f(8, false);
+            f(12, false);
+            f(20, false);
         }
-        // LF_ARGLIST: a count and one entry per count.
         0x1201 => {
             let Some(count) = word(record, 4) else { return };
             for i in 0..count.min(4096) as usize {
-                cite(record, 8 + i * 4, false);
+                f(8 + i * 4, false);
             }
         }
-        // LF_FIELDLIST: member records with **no** length words -- LLVM's
-        // `handleFieldList` computes every member's extent from its kind and
-        // then skips padding bytes (`>= 0xf0`, dropping `& 0xf`). The nested
-        // leaf of an `LF_MEMBER` is four bytes into the member, after the
-        // two bytes of kind and two of attributes.
         0x1203 => {
             let mut at = 4;
             while at + 4 <= record.len() {
                 let sub_kind = u16::from_le_bytes([record[at], record[at + 1]]);
                 let measured = match sub_kind {
-                    // LF_BCLASS, LF_BINTERFACE: kind, attributes, type, offset.
                     0x1400 | 0x151a => {
-                        cite(record, at + 4, false);
+                        f(at + 4, false);
                         encoded_length(record, at + 8).map(|rest| 8 + rest)
                     }
-                    // LF_ENUMERATE: kind, attributes, value, name. No type.
                     0x1502 => encoded_length(record, at + 4).and_then(|rest| {
                         name_length(record, at + 4 + rest).map(|name| 4 + rest + name)
                     }),
-                    // LF_MEMBER: kind, attributes, type, offset, name.
                     0x150d => {
-                        cite(record, at + 4, false);
+                        f(at + 4, false);
                         encoded_length(record, at + 8).and_then(|rest| {
                             name_length(record, at + 8 + rest).map(|name| 8 + rest + name)
                         })
                     }
-                    // LF_METHOD: kind, count, the LF_METHODLIST index, name.
                     0x150f => {
-                        cite(record, at + 4, false);
+                        f(at + 4, false);
                         name_length(record, at + 8).map(|name| 8 + name)
                     }
-                    // LF_ONEMETHOD: kind, attributes, type -- then a virtual
-                    // base offset for introducing virtuals -- then the name.
                     0x1511 => {
-                        cite(record, at + 4, false);
+                        f(at + 4, false);
                         let attributes = u16::from_le_bytes([record[at + 2], record[at + 3]]);
                         let fixed = if is_introducing_virtual(attributes) { 12 } else { 8 };
                         name_length(record, at + fixed).map(|name| fixed + name)
                     }
-                    // LF_NESTTYPE and LF_STMEMBER: kind, padding or
-                    // attributes, type, name.
                     0x1510 | 0x150e => {
-                        cite(record, at + 4, false);
+                        f(at + 4, false);
                         name_length(record, at + 8).map(|name| 8 + name)
                     }
-                    // LF_VBCLASS, LF_IVBCLASS: kind, attributes, two types and
-                    // two encoded integers.
                     0x1401 | 0x1402 => {
-                        cite(record, at + 4, false);
-                        cite(record, at + 8, false);
+                        f(at + 4, false);
+                        f(at + 8, false);
                         encoded_length(record, at + 12).and_then(|first| {
                             encoded_length(record, at + 12 + first)
                                 .map(|second| 12 + first + second)
                         })
                     }
-                    // LF_VFUNCTAB and LF_INDEX: kind, padding, one type.
                     0x1409 | 0x1404 => {
-                        cite(record, at + 4, false);
+                        f(at + 4, false);
                         Some(8)
                     }
-                    _ => return, // LLVM stops citing the rest as well.
+                    _ => return,
                 };
                 let Some(size) = measured else { return };
                 at += size;
@@ -1177,82 +1467,111 @@ fn rewrite_type_record(record: &mut [u8], map: &[(bool, u32)]) {
                 }
             }
         }
-        // LF_BITFIELD: the integral type it widens.
-        0x1205 => cite(record, 4, false),
-        // LF_METHODLIST: a run of methods -- attributes, padding, type, and a
-        // virtual base offset for introducing virtuals.
+        0x1205 => f(4, false),
         0x1206 => {
             let mut at = 4;
             while at + 8 <= record.len() {
-                cite(record, at + 4, false);
+                f(at + 4, false);
                 let attributes = u16::from_le_bytes([record[at], record[at + 1]]);
                 at += if is_introducing_virtual(attributes) { 12 } else { 8 };
             }
         }
-        // LF_ARRAY: element type and index type.
         0x1503 => {
-            cite(record, 4, false);
-            cite(record, 8, false);
+            f(4, false);
+            f(8, false);
         }
-        // LF_CLASS, LF_STRUCTURE, LF_INTERFACE: count and properties, then the
-        // field list, the forward reference and the vshape -- three type words
-        // at content 4, 8 and 12, exactly what LLVM's merger cites. The names
-        // that follow are plain text, not indices (段階3-RUSTPDB read from
-        // `TypeRecordMapping.cpp`'s `mapNameAndUniqueName`).
         0x1504 | 0x1505 | 0x1519 => {
-            cite(record, 8, false);
-            cite(record, 12, false);
-            cite(record, 16, false);
+            f(8, false);
+            f(12, false);
+            f(16, false);
         }
-        // LF_UNION cites only its field list; LF_ENUM its field list and the
-        // underlying type.
-        0x1506 => cite(record, 8, false),
+        0x1506 => f(8, false),
         0x1507 => {
-            cite(record, 8, false);
-            cite(record, 12, false);
+            f(8, false);
+            f(12, false);
         }
-        // LF_VFTABLE: the complete class and the class it overrides.
+        // LF_ALIAS: underlying type index followed by NUL-terminated name.
+        0x150a => f(4, false),
         0x151d => {
-            cite(record, 4, false);
-            cite(record, 8, false);
+            f(4, false);
+            f(8, false);
         }
-        // LF_FUNC_ID: the enclosing id record and the function type.
         0x1601 => {
-            cite(record, 4, true);
-            cite(record, 8, false);
+            f(4, true);
+            f(8, false);
         }
-        // LF_MFUNC_ID: the class and the function type.
         0x1602 => {
-            cite(record, 4, false);
-            cite(record, 8, false);
+            f(4, false);
+            f(8, false);
         }
-        // LF_BUILDINFO: a count of id-stream entries.
         0x1603 => {
             if record.len() < 6 {
                 return;
             }
             let count = u16::from_le_bytes([record[4], record[5]]) as usize;
             for i in 0..count.min(4096) {
-                cite(record, 6 + i * 4, true);
+                f(6 + i * 4, true);
             }
         }
-        // LF_SUBSTR_LIST: a count of id-stream entries.
         0x1604 => {
             let Some(count) = word(record, 4) else { return };
             for i in 0..count.min(4096) as usize {
-                cite(record, 8 + i * 4, true);
+                f(8 + i * 4, true);
             }
         }
-        // LF_STRING_ID: the enclosing id record.
-        0x1605 => cite(record, 4, true),
-        // LF_UDT_SRC_LINE: the type and the file id record.
+        0x1605 => f(4, true),
         0x1606 => {
-            cite(record, 4, false);
-            cite(record, 8, true);
+            f(4, false);
+            f(8, true);
         }
-        // LF_UDT_MOD_SRC_LINE: the type (its file field is a table entry).
-        0x1607 => cite(record, 4, false),
+        0x1607 => f(4, false),
         _ => {}
+    }
+}
+
+fn rewrite_type_record(record: &mut [u8], map: &[(bool, u32)]) {
+    let mut scratch = Vec::new();
+    rewrite_type_record_with_scratch(record, map, &mut scratch);
+}
+
+fn rewrite_type_record_with_scratch(
+    record: &mut [u8],
+    map: &[(bool, u32)],
+    overflow: &mut Vec<(usize, bool)>,
+) {
+    let mut offsets: [usize; 16] = [0; 16];
+    let mut want_ipis: [bool; 16] = [false; 16];
+    let mut n = 0usize;
+    overflow.clear();
+    visit_type_refs(record, |at, want_ipi| {
+        if n < 16 {
+            offsets[n] = at;
+            want_ipis[n] = want_ipi;
+            n += 1;
+        } else {
+            overflow.push((at, want_ipi));
+        }
+    });
+    let mut patch = |at: usize, want_ipi: bool| {
+        if at + 4 > record.len() {
+            return;
+        }
+        let cited =
+            u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]]);
+        if cited < 0x1000 {
+            return;
+        }
+        let Some(&(ipi, merged)) = map.get(cited as usize - 0x1000) else { return };
+        if ipi != want_ipi {
+            return;
+        }
+        record[at..at + 4].copy_from_slice(&merged.to_le_bytes());
+    };
+    for i in 0..n {
+        patch(offsets[i], want_ipis[i]);
+    }
+    for &(at, want_ipi) in overflow.iter() {
+        patch(at, want_ipi);
     }
 }
 
@@ -2206,19 +2525,22 @@ impl MsfLayout {
             jobs.into_iter().for_each(write_job);
             return;
         }
-        // Claim batches from low to high blocks even when workers finish at
-        // different speeds. The lock only protects advancing the iterator.
-        let workers = pdb_workers().min(jobs.len());
-        let jobs = std::sync::Mutex::new(jobs.into_iter());
-        rayon::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|_| {
-                    loop {
-                        let job = jobs.lock().unwrap().next();
-                        let Some(job) = job else { break };
-                        write_job(job);
-                    }
-                });
+        // Claim batches from low to high blocks using the already-warm COFF
+        // thread pool so we never spawn a redundant 24-thread rayon pool.
+        let job_count = jobs.len();
+        let jobs_cell: Vec<std::cell::UnsafeCell<Option<MsfBatch<'_>>>> =
+            jobs.into_iter().map(|j| std::cell::UnsafeCell::new(Some(j))).collect();
+        let jobs_ptr = jobs_cell.as_ptr() as usize;
+        crate::parallel::parallel_for_range(job_count, 1, |lo, hi| {
+            for i in lo..hi {
+                // SAFETY: Each index `i` is claimed by exactly one worker.
+                let job = unsafe {
+                    (*(*(jobs_ptr as *const std::cell::UnsafeCell<Option<MsfBatch<'_>>>).add(i))
+                        .get())
+                    .take()
+                    .unwrap()
+                };
+                write_job(job);
             }
         });
     }
@@ -2255,10 +2577,8 @@ impl BuiltPdb {
     /// Writes the complete MSF 7.00 container directly into the buffer.
     pub fn write_msf_into(&self, out: &mut [u8]) {
         assert_eq!(out.len(), self.msf_len());
-        pdb_pool().install(|| {
-            self.layout.write_chunks(out, &mut [], |chunk, offset, dest| {
-                dest.copy_from_slice(&self.streams[chunk.stream][offset..offset + dest.len()]);
-            });
+        self.layout.write_chunks(out, &mut [], |chunk, offset, dest| {
+            dest.copy_from_slice(&self.streams[chunk.stream][offset..offset + dest.len()]);
         });
         self.layout.write_directory(out);
     }
@@ -2378,20 +2698,14 @@ impl StreamingPdb<'_, '_> {
         assert_eq!(out.len(), self.msf_len());
         let _t_msf = self.timings.as_ref().map(|handle| handle.child("pdb_msf_assembly"));
         let mut stream_digests = vec![[0; 32]; self.layout.chunks().count()];
-        let (image_digests, ()) = pdb_pool().install(|| {
-            rayon::join(
-                || {
-                    self.image_with_zero_guid
-                        .par_chunks(GUID_CHUNK)
-                        .map(|chunk| *blake3::hash(chunk).as_bytes())
-                        .collect::<Vec<_>>()
-                },
-                || {
-                    self.layout.write_chunks(out, &mut stream_digests, |chunk, offset, dest| {
-                        self.streams[chunk.stream].copy_to(self.modules, offset, dest);
-                    })
-                },
-            )
+        let img_chunks: Vec<&[u8]> = self.image_with_zero_guid.chunks(GUID_CHUNK).collect();
+        let image_digests: Vec<[u8; 32]> = if img_chunks.len() >= 2 && pdb_workers() > 1 {
+            crate::parallel::parallel_map(&img_chunks, |chunk| *blake3::hash(chunk).as_bytes())
+        } else {
+            img_chunks.iter().map(|chunk| *blake3::hash(chunk).as_bytes()).collect()
+        };
+        self.layout.write_chunks(out, &mut stream_digests, |chunk, offset, dest| {
+            self.streams[chunk.stream].copy_to(self.modules, offset, dest);
         });
         let guid = pdb_guid(
             std::iter::once(self.image_with_zero_guid.len())
@@ -2431,20 +2745,35 @@ fn build_symbol_streams(
     publics: &[PublicSymbol<'_>],
     modules: &[Module<'_>],
     timings: Option<&mold_common::perf::TimerHandle>,
+    parallel: bool,
 ) -> [Vec<u8>; 3] {
-    let workers = pdb_workers();
+    let workers = if parallel { pdb_workers() } else { 1 };
     let (records, mut public_names, mut addresses, mut names) = {
         let _t_records = timings.map(|handle| handle.child("pdb_sym_records"));
         build_symbol_records(publics, modules, workers)
     };
     let _t_index = timings.map(|handle| handle.child("pdb_sym_index"));
     let hash_index = |names: &mut [IndexedSymbol<'_>]| {
-        if names.is_empty() { Vec::new() } else { symbol_hash_index_parallel(names, workers) }
+        if names.is_empty() {
+            Vec::new()
+        } else if parallel {
+            symbol_hash_index_parallel(names, workers)
+        } else {
+            symbol_hash_index(names)
+        }
     };
-    let (globals, (public_hash, ())) = rayon::join(
-        || hash_index(&mut names),
-        || rayon::join(|| hash_index(&mut public_names), || addresses.par_sort_unstable()),
-    );
+    let (globals, public_hash) = if parallel {
+        let (g, (p, ())) = rayon::join(
+            || hash_index(&mut names),
+            || rayon::join(|| hash_index(&mut public_names), || addresses.par_sort_unstable()),
+        );
+        (g, p)
+    } else {
+        let g = hash_index(&mut names);
+        let p = hash_index(&mut public_names);
+        addresses.sort_unstable();
+        (g, p)
+    };
     let mut public_stream = Vec::new();
     if !public_hash.is_empty() {
         public_stream.reserve_exact(28 + public_hash.len() + addresses.len() * 4);
@@ -2518,49 +2847,72 @@ fn prepare_pdb_streams<'m>(
 ) -> (Vec<StreamSource<'m>>, Vec<u32>, MsfLayout) {
     let child = |name| timings.map(|handle| handle.child(name));
     let (mut contributions, mut module_info, mut symbols, mut hashes) = (None, None, None, None);
-    pdb_pool().install(|| {
-        rayon::scope(|scope| {
-            scope.spawn(|_| {
-                let _t_contributions = child("pdb_contributions");
-                contributions = Some(contribution_stream(modules));
-            });
-            scope.spawn(|_| {
-                let (names_bytes, name_ids) = {
-                    let _t_names = child("pdb_names");
-                    let mut all_names = Vec::new();
-                    let mut known: FastSet<&str> = FastSet::with_capacity_and_hasher(
-                        modules.iter().map(|module| module.source_files.len()).sum(),
-                        Default::default(),
-                    );
-                    for module in modules.iter() {
-                        for name in &module.source_files {
-                            if known.insert(name.as_ref()) {
-                                all_names.push(name.as_ref());
-                            }
-                        }
+    let build_module_info = || {
+        let (names_bytes, name_ids) = {
+            let _t_names = child("pdb_names");
+            let mut all_names = Vec::new();
+            let mut known: FastSet<&str> = FastSet::with_capacity_and_hasher(
+                modules.iter().map(|module| module.source_files.len()).sum(),
+                Default::default(),
+            );
+            for module in modules.iter() {
+                for name in &module.source_files {
+                    if known.insert(name.as_ref()) {
+                        all_names.push(name.as_ref());
                     }
-                    encode_names(&all_names)
-                };
-                let (mod_info, section_index) = {
-                    let _t_mod_info = child("pdb_mod_info");
-                    mod_info_stream(modules)
-                };
-                let file_info = {
-                    let _t_file_info = child("pdb_file_info");
-                    file_info_stream(modules)
-                };
-                module_info = Some((names_bytes, name_ids, mod_info, section_index, file_info));
-            });
-            scope.spawn(|_| symbols = Some(build_symbol_streams(publics, modules, timings)));
-            scope.spawn(|_| {
-                let _t_hashes = child("pdb_type_hashes");
-                hashes = Some(rayon::join(
-                    || type_hash_source(types.tpi_hash.as_ref(), &types.tpi),
-                    || type_hash_source(types.ipi_hash.as_ref(), &types.ipi),
-                ));
-            });
-        })
-    });
+                }
+            }
+            encode_names(&all_names)
+        };
+        let (mod_info, section_index) = {
+            let _t_mod_info = child("pdb_mod_info");
+            mod_info_stream(modules)
+        };
+        let file_info = {
+            let _t_file_info = child("pdb_file_info");
+            file_info_stream(modules)
+        };
+        (names_bytes, name_ids, mod_info, section_index, file_info)
+    };
+    let use_rayon_scope = pdb_workers() > 1
+        && (modules.len() >= 128
+            || publics.len() >= 8192
+            || (types.tpi_hash.is_none() && types.tpi.len() >= 4 * 1024 * 1024));
+    if use_rayon_scope {
+        pdb_pool().install(|| {
+            rayon::scope(|scope| {
+                scope.spawn(|_| {
+                    let _t_contributions = child("pdb_contributions");
+                    contributions = Some(contribution_stream(modules));
+                });
+                scope.spawn(|_| {
+                    module_info = Some(build_module_info());
+                });
+                scope.spawn(|_| symbols = Some(build_symbol_streams(publics, modules, timings, true)));
+                scope.spawn(|_| {
+                    let _t_hashes = child("pdb_type_hashes");
+                    hashes = Some(rayon::join(
+                        || type_hash_source(types.tpi_hash.as_ref(), &types.tpi),
+                        || type_hash_source(types.ipi_hash.as_ref(), &types.ipi),
+                    ));
+                });
+            })
+        });
+    } else {
+        {
+            let _t_contributions = child("pdb_contributions");
+            contributions = Some(contribution_stream(modules));
+        }
+        module_info = Some(build_module_info());
+        symbols = Some(build_symbol_streams(publics, modules, timings, false));
+        {
+            let _t_hashes = child("pdb_type_hashes");
+            hashes = Some((
+                type_hash_source(types.tpi_hash.as_ref(), &types.tpi),
+                type_hash_source(types.ipi_hash.as_ref(), &types.ipi),
+            ));
+        }
+    }
     let (names_bytes, name_ids, mod_info, section_index, file_info) = module_info.unwrap();
     let (tpi_hash, ipi_hash) = hashes.unwrap();
 
@@ -2680,25 +3032,30 @@ pub fn prepare_streaming_pdb_with_block_size<'m, 'a>(
         let _t_modules = timings.map(|handle| handle.child("pdb_module_streams"));
         let StreamSource::Owned(names_bytes) = &streams[STREAM_NAMES] else { unreachable!() };
         let name_offsets = encoded_name_offsets(names_bytes, &name_ids);
-        pdb_pool().install(|| {
-            modules
-                .par_iter_mut()
-                .with_min_len(32)
-                .filter(|module| module.has_debug_info)
-                .for_each_init(FastMap::default, |local, module| {
-                    let lines = if LINES && module.source_file_count > 0 {
-                        module.lines.as_mut_slice()
-                    } else {
-                        &mut []
-                    };
-                    prepare_module_body(
-                        &mut module.symbols,
-                        lines,
-                        &module.source_files,
-                        &name_offsets,
-                        local,
-                    );
-                });
+        let mods_ptr = modules.as_mut_ptr() as usize;
+        let n_mods = modules.len();
+        let chunk = if n_mods >= 64 { (n_mods / 32).clamp(4, 32) } else { n_mods.max(1) };
+        crate::parallel::parallel_for_range(n_mods, chunk, |lo, hi| {
+            let mut local = FastMap::default();
+            for i in lo..hi {
+                // SAFETY: Disjoint indices `lo..hi` in `modules`.
+                let module = unsafe { &mut *(mods_ptr as *mut Module<'a>).add(i) };
+                if !module.has_debug_info {
+                    continue;
+                }
+                let lines = if LINES && module.source_file_count > 0 {
+                    module.lines.as_mut_slice()
+                } else {
+                    &mut []
+                };
+                prepare_module_body(
+                    &mut module.symbols,
+                    lines,
+                    &module.source_files,
+                    &name_offsets,
+                    &mut local,
+                );
+            }
         });
     }
     StreamingPdb {
@@ -6083,5 +6440,57 @@ mod tests {
         let hash_p = symbol_hash_index_parallel(&mut pub_p, 4);
         assert_eq!(hash_s, hash_p, "GSI/PSI hash index must match serial byte-for-byte");
         let _ = (&mut proc_s, &mut proc_p);
+    }
+
+    #[test]
+    fn graph_aware_unhashed_merge_prevents_local_index_collision_and_dedups_structural_twins() {
+        let make_rec = |kind: u16, payload: &[u8]| -> Vec<u8> {
+            let mut body = Vec::new();
+            let raw_len = 2 + payload.len();
+            let padded_total = (2 + raw_len).next_multiple_of(4);
+            put16(&mut body, (padded_total - 2) as u16);
+            put16(&mut body, kind);
+            body.extend_from_slice(payload);
+            while body.len() < padded_total {
+                body.push(0xf0 + (padded_total - body.len()) as u8);
+            }
+            body
+        };
+        let make_ptr = |referent: u32| -> Vec<u8> {
+            let mut p = Vec::new();
+            put32(&mut p, referent);
+            put32(&mut p, 0x0001_000C);
+            make_rec(0x1002, &p)
+        };
+        // Object 0: 0x1000 = ptr(int32), 0x1001 = ptr(0x1000) [= int**]
+        let a0 = make_ptr(0x0074);
+        let a1 = make_ptr(0x1000);
+        // Object 1: 0x1000 = ptr(uint32), 0x1001 = ptr(0x1000) [= uint**, SAME raw bytes as a1!],
+        //           0x1002 = ptr(int32), 0x1003 = ptr(0x1002) [= int**, DIFFERENT local index from a1!]
+        let b0 = make_ptr(0x0075);
+        let b1 = make_ptr(0x1000);
+        let b2 = make_ptr(0x0074);
+        let b3 = make_ptr(0x1002);
+        assert_eq!(a1, b1, "raw bytes collide across distinct local referents");
+        assert_ne!(a1, b3, "raw bytes differ for structurally identical int**");
+
+        let records = vec![vec![a0.as_slice(), a1.as_slice()], vec![b0.as_slice(), b1.as_slice(), b2.as_slice(), b3.as_slice()]];
+        let ghashes: Vec<Option<&[u8]>> = vec![None, None];
+        let keep = vec![vec![true; 2], vec![true; 4]];
+
+        let serial = merge_types_ghash_with_workers(&records, &ghashes, &keep, 1);
+        let parallel = merge_types_ghash_with_workers(&records, &ghashes, &keep, 4);
+        assert_eq!(serial.tpi, parallel.tpi);
+        assert_eq!(serial.maps, parallel.maps);
+        // Must have exactly 4 distinct TPI records: int*, int**, uint*, uint**
+        assert_eq!(serial.tpi_end, 0x1004);
+        // a1 (int**) and b1 (uint**) MUST NOT collide despite identical raw bytes!
+        assert_ne!(serial.maps[0][1], serial.maps[1][1]);
+        // a1 (int**) and b3 (int**) MUST deduplicate despite differing local indices!
+        assert_eq!(serial.maps[0][1], serial.maps[1][3]);
+        // a0 (int*) and b2 (int*) MUST deduplicate!
+        assert_eq!(serial.maps[0][0], serial.maps[1][2]);
+        // Fused TPI hash index must be populated and match type_hash_index.
+        assert_eq!(serial.tpi_hash.as_ref(), Some(&type_hash_index(&serial.tpi)));
     }
 }

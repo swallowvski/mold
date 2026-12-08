@@ -302,27 +302,41 @@ fn cv_symbol_records(
     input: &Input<'_>,
     sym_pos: &[u32],
     debug_s: &[(&reader::Section<'_>, Vec<pdb::Subsection<'_>>, bool)],
+    preparsed: Option<&PreparsedDebugS>,
     types: &ResolvedTypeStreams,
     sec_rows: &[u16],
 ) -> Vec<u8> {
     let mut out = Vec::new();
-    for (section, subs, relocs_sorted) in debug_s {
+    for (ds_idx, (section, subs, relocs_sorted)) in debug_s.iter().enumerate() {
+        let mut sym_sub_idx = 0usize;
         for sub in subs.iter().filter(|sub| sub.kind == crate::coff::CV_SECTION_SYMBOL_RECORDS) {
-            let dead = dead_procedure_spans(
-                link,
-                oi,
-                input,
-                sym_pos,
-                section,
-                *relocs_sorted,
-                sub.offset,
-                sub.bytes,
-            );
+            let cached_dead = preparsed
+                .and_then(|p| p.dead_spans.get(ds_idx))
+                .and_then(|v| v.get(sym_sub_idx))
+                .map(Vec::as_slice);
+            sym_sub_idx += 1;
+            let computed_dead;
+            let dead = match cached_dead {
+                Some(spans) => spans,
+                None => {
+                    computed_dead = dead_procedure_spans(
+                        link,
+                        oi,
+                        input,
+                        sym_pos,
+                        section,
+                        *relocs_sorted,
+                        sub.offset,
+                        sub.bytes,
+                    );
+                    &computed_dead
+                }
+            };
             let Some(maps) = pdb::copy_records_with_types(
                 &mut out,
                 sub.bytes,
                 types.function_types_for(oi),
-                &dead,
+                dead,
             ) else {
                 return Vec::new();
             };
@@ -386,12 +400,14 @@ fn dead_procedure_spans(
     sub_start: usize,
     bytes: &[u8],
 ) -> Vec<std::ops::Range<usize>> {
-    // S_GPROC32_ID, S_LPROC32_ID, S_GPROC32, S_LPROC32 open a scope;
-    // S_PROC_ID_END and S_END close it (段階4-B-xxvii).
-    const OPEN: [u16; 4] = [0x1147, 0x1146, 0x1110, 0x110f];
+    // S_GPROC32_ID, S_LPROC32_ID, S_GPROC32, S_LPROC32 open a procedure scope;
+    // S_THUNK32, S_BLOCK32, S_WITH32, S_SEPCODE open nested S_END-closed scopes
+    // so their S_END does not close an enclosing procedure early.
+    const PROC_OPEN: [u16; 4] = [0x1147, 0x1146, 0x1110, 0x110f];
+    const NESTED_OPEN: [u16; 4] = [0x1102, 0x1103, 0x1104, 0x1132];
     const CLOSE: [u16; 2] = [0x114F, 0x0006];
     let mut spans = Vec::new();
-    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut stack: Vec<Option<(usize, bool)>> = Vec::new();
     let sub_rels =
         relocs_in_range(section.relocations, relocs_sorted, sub_start, sub_start + bytes.len());
     let mut rel_cursor = 0usize;
@@ -403,7 +419,7 @@ fn dead_procedure_spans(
             break;
         }
         let kind = u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]);
-        if OPEN.contains(&kind) {
+        if PROC_OPEN.contains(&kind) {
             let lo = sub_start + at;
             let hi = lo + whole;
             let placed = if relocs_sorted {
@@ -428,9 +444,11 @@ fn dead_procedure_spans(
             } else {
                 procedure_is_placed_slice(link, oi, input, sym_pos, sub_rels, lo, hi)
             };
-            stack.push((at, placed));
+            stack.push(Some((at, placed)));
+        } else if NESTED_OPEN.contains(&kind) {
+            stack.push(None);
         } else if CLOSE.contains(&kind)
-            && let Some((start, false)) = stack.pop()
+            && let Some(Some((start, false))) = stack.pop()
         {
             spans.push(start..at + whole);
         }
@@ -459,11 +477,11 @@ fn procedure_is_placed_slice(
         if reloc.symbol_type.get() != crate::coff::IMAGE_REL_AMD64_SECREL {
             continue;
         }
-        judged = true;
         let Some(symbol) = sym_by_pos(input, sym_pos, reloc.symbol_table_index.get() as usize)
         else {
             continue;
         };
+        judged = true;
         let number = symbol.record.section_number.get();
         if number == 0 {
             continue;
@@ -526,9 +544,16 @@ fn cv_line_sections(
 type InputTypeMap = (Vec<(bool, u32)>, pdb::FastMap<u32, u32>);
 
 #[derive(Default)]
+struct PreparsedDebugS {
+    relocs_sorted: Vec<bool>,
+    dead_spans: Vec<Vec<Vec<std::ops::Range<usize>>>>,
+}
+
+#[derive(Default)]
 pub(crate) struct ResolvedTypeStreams {
     types: Arc<pdb::TypeStreams>,
     map_overrides: FastMap<usize, InputTypeMap>,
+    preparsed_debug_s: Vec<Option<PreparsedDebugS>>,
 }
 
 impl ResolvedTypeStreams {
@@ -576,7 +601,11 @@ impl CachedTypeMerge {
                 pdb::remap_input_ghashes(index, &types.records, types.ghashes?, &types.reached)?;
             map_overrides.insert(oi, row);
         }
-        Some(ResolvedTypeStreams { types: self.types.clone(), map_overrides })
+        Some(ResolvedTypeStreams {
+            types: self.types.clone(),
+            map_overrides,
+            preparsed_debug_s: Vec::new(),
+        })
     }
 }
 
@@ -622,18 +651,20 @@ pub(crate) fn type_streams(
         let input = &link.inputs[oi];
         if let Some(cached) = &input.cached {
             let types = cached.read_debug_types();
-            (types.records.clone(), types.ghashes, types.reached.clone())
+            (types.records.clone(), types.ghashes, types.reached.clone(), None)
         } else {
-            read_debug_types(&input.object)
+            read_debug_types_for_link(link, oi)
         }
     });
     let mut records: Vec<Vec<&[u8]>> = Vec::with_capacity(per_input.len());
     let mut ghashes: Vec<Option<&[u8]>> = Vec::with_capacity(per_input.len());
     let mut keep_flags: Vec<Vec<bool>> = Vec::with_capacity(per_input.len());
-    for (list, ghash, reached) in per_input {
+    let mut preparsed_debug_s: Vec<Option<PreparsedDebugS>> = Vec::with_capacity(per_input.len());
+    for (list, ghash, reached, preparsed) in per_input {
         records.push(list);
         ghashes.push(ghash);
         keep_flags.push(reached);
+        preparsed_debug_s.push(preparsed);
     }
     let types = Arc::new(pdb::merge_types_ghash(&records, &ghashes, &keep_flags));
     if let Some(daemon) = daemon {
@@ -653,12 +684,27 @@ pub(crate) fn type_streams(
         std::mem::forget(records);
         std::mem::forget(keep_flags);
     }
-    ResolvedTypeStreams { types, map_overrides: FastMap::default() }
+    ResolvedTypeStreams { types, map_overrides: FastMap::default(), preparsed_debug_s }
 }
 
 pub(crate) type DebugTypes<'a> = (Vec<&'a [u8]>, Option<&'a [u8]>, Vec<bool>);
 
 pub(crate) fn read_debug_types<'a>(object: &reader::Object<'a>) -> DebugTypes<'a> {
+    let (list, ghash, reached, _) = read_debug_types_inner(object, None);
+    (list, ghash, reached)
+}
+
+fn read_debug_types_for_link<'a>(
+    link: &Link<'a>,
+    oi: usize,
+) -> (Vec<&'a [u8]>, Option<&'a [u8]>, Vec<bool>, Option<PreparsedDebugS>) {
+    read_debug_types_inner(&link.inputs[oi].object, Some((link, oi)))
+}
+
+fn read_debug_types_inner<'a>(
+    object: &reader::Object<'a>,
+    live_ctx: Option<(&Link<'a>, usize)>,
+) -> (Vec<&'a [u8]>, Option<&'a [u8]>, Vec<bool>, Option<PreparsedDebugS>) {
     let mut t_secs = 0usize;
     let mut h_sec: Option<&[u8]> = None;
     let mut h_secs = 0usize;
@@ -679,6 +725,9 @@ pub(crate) fn read_debug_types<'a>(object: &reader::Object<'a>) -> DebugTypes<'a
     } else {
         None
     };
+    if list.is_empty() {
+        return (list, ghash, Vec::new(), None);
+    }
     let mut reached = vec![false; list.len()];
     let mut queue: Vec<usize> = Vec::new();
     let offer = |value: u32, queue: &mut Vec<usize>, reached: &mut Vec<bool>| {
@@ -691,21 +740,93 @@ pub(crate) fn read_debug_types<'a>(object: &reader::Object<'a>) -> DebugTypes<'a
             queue.push(position);
         }
     };
+    let scan_records = |mut bytes: &[u8],
+                        mut dead: &[std::ops::Range<usize>],
+                        queue: &mut Vec<usize>,
+                        reached: &mut Vec<bool>| {
+        let end = bytes.len();
+        while let Some(header) = bytes.first_chunk::<4>() {
+            let whole = 2 + u16::from_le_bytes([header[0], header[1]]) as usize;
+            let (record, rest) = match bytes.split_at_checked(whole) {
+                Some((record, rest)) if whole >= 4 => {
+                    let at = end - bytes.len();
+                    while let Some((span, next)) = dead.split_first() {
+                        if span.end > at {
+                            break;
+                        }
+                        dead = next;
+                    }
+                    if let Some(span) = dead.first()
+                        && span.start <= at
+                    {
+                        let skip = (span.end - at).max(whole).min(bytes.len());
+                        bytes = &bytes[skip..];
+                        continue;
+                    }
+                    (record, rest)
+                }
+                // Keep scanning the remainder of a malformed subsection.
+                _ => (bytes, &[][..]),
+            };
+            for word in record.as_chunks::<4>().0 {
+                offer(u32::from_le_bytes(*word), queue, reached);
+            }
+            bytes = rest;
+        }
+    };
+    let mut preparsed = live_ctx.map(|_| PreparsedDebugS::default());
     for section in object.sections.iter().filter(|sec| sec.name == b".debug$S") {
-        let Ok(subs) = pdb::subsections(section.contents) else { continue };
+        let Ok(subs) = pdb::subsections(section.contents) else {
+            if let Some(p) = &mut preparsed {
+                p.relocs_sorted.push(true);
+                p.dead_spans.push(Vec::new());
+            }
+            continue;
+        };
+        let relocs_sorted = if live_ctx.is_some() {
+            section
+                .relocations
+                .windows(2)
+                .all(|w| w[0].virtual_address.get() <= w[1].virtual_address.get())
+        } else {
+            false
+        };
+        let mut sec_dead_spans = Vec::new();
         for sub in subs.into_iter().filter(|sub| sub.kind == crate::coff::CV_SECTION_SYMBOL_RECORDS)
         {
-            for word in sub.bytes.as_chunks::<4>().0 {
-                offer(u32::from_le_bytes(*word), &mut queue, &mut reached);
+            if let Some((link, oi)) = live_ctx {
+                let input = &link.inputs[oi];
+                let dead = dead_procedure_spans(
+                    link,
+                    oi,
+                    input,
+                    &input.object.sym_index_to_pos,
+                    section,
+                    relocs_sorted,
+                    sub.offset,
+                    sub.bytes,
+                );
+                scan_records(sub.bytes, &dead, &mut queue, &mut reached);
+                sec_dead_spans.push(dead);
+            } else {
+                scan_records(sub.bytes, &[], &mut queue, &mut reached);
             }
+        }
+        if let Some(p) = &mut preparsed {
+            p.relocs_sorted.push(relocs_sorted);
+            p.dead_spans.push(sec_dead_spans);
         }
     }
     while let Some(position) = queue.pop() {
-        for word in list[position].as_chunks::<4>().0 {
-            offer(u32::from_le_bytes(*word), &mut queue, &mut reached);
-        }
+        let rec = list[position];
+        pdb::visit_type_refs(rec, |at, _want_ipi| {
+            if at + 4 <= rec.len() {
+                let value = u32::from_le_bytes([rec[at], rec[at + 1], rec[at + 2], rec[at + 3]]);
+                offer(value, &mut queue, &mut reached);
+            }
+        });
     }
-    (list, ghash, reached)
+    (list, ghash, reached, preparsed)
 }
 
 /// The byte groups inside each image section, named after the input sections
@@ -835,7 +956,7 @@ pub(crate) fn pdb_modules<'a>(
         }
         sec_rows.push(row);
     }
-    par_inputs(link.inputs.len(), |oi| {
+    let build_module = |oi: usize| {
         let input = &link.inputs[oi];
         let mut contributions = Vec::new();
         for (si, sec) in input.object.sections.iter().enumerate() {
@@ -857,17 +978,23 @@ pub(crate) fn pdb_modules<'a>(
         let nothing_placed = contributions.is_empty();
         let (symbols, lines, source_files, referenced_files) = if has_debug_info {
             let sym_pos = &input.object.sym_index_to_pos;
+            let preparsed = types.preparsed_debug_s.get(oi).and_then(Option::as_ref);
             // Parse each `.debug$S` section's subsections ONCE and reuse for
             // symbol records, line blocks, source file lists, and referenced files.
             let mut debug_s_ok = true;
             let mut debug_s = Vec::new();
-            for sec in input.object.sections.iter().filter(|sec| sec.name == b".debug$S") {
+            for (ds_idx, sec) in
+                input.object.sections.iter().filter(|sec| sec.name == b".debug$S").enumerate()
+            {
                 match pdb::subsections(sec.contents) {
                     Ok(subs) => {
-                        let sorted = sec
-                            .relocations
-                            .windows(2)
-                            .all(|w| w[0].virtual_address.get() <= w[1].virtual_address.get());
+                        let sorted = preparsed
+                            .and_then(|p| p.relocs_sorted.get(ds_idx).copied())
+                            .unwrap_or_else(|| {
+                                sec.relocations.windows(2).all(|w| {
+                                    w[0].virtual_address.get() <= w[1].virtual_address.get()
+                                })
+                            });
                         debug_s.push((sec, subs, sorted));
                     }
                     Err(_) => {
@@ -877,7 +1004,7 @@ pub(crate) fn pdb_modules<'a>(
                 }
             }
             let symbols = if debug_s_ok {
-                cv_symbol_records(link, oi, input, sym_pos, &debug_s, types, &sec_rows)
+                cv_symbol_records(link, oi, input, sym_pos, &debug_s, preparsed, types, &sec_rows)
             } else {
                 Vec::new()
             };
@@ -914,5 +1041,45 @@ pub(crate) fn pdb_modules<'a>(
             source_files,
             referenced_files,
         }
-    })
+    };
+    let n = link.inputs.len();
+    if n < 8 || mold_common::error::is_daemon_active() {
+        return par_inputs(n, build_module);
+    }
+    // LPT scheduling: process inputs with the largest `.debug$S` bytes first so
+    // huge Rust/C++ translation units don't stall the parallel tail.
+    let mut order: Vec<(usize, usize)> = (0..n)
+        .map(|oi| {
+            let weight: usize = link.inputs[oi]
+                .object
+                .sections
+                .iter()
+                .filter(|sec| sec.name == b".debug$S")
+                .map(|sec| sec.contents.len())
+                .sum();
+            (weight, oi)
+        })
+        .collect();
+    order.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut out: Vec<std::mem::MaybeUninit<pdb::Module<'a>>> = Vec::with_capacity(n);
+    // SAFETY: `MaybeUninit<pdb::Module>` needs no initialization.
+    unsafe {
+        out.set_len(n);
+    }
+    let out_ptr = out.as_mut_ptr() as usize;
+    let chunk = (n / 128).clamp(1, 8);
+    crate::parallel::parallel_for_range(n, chunk, |lo, hi| {
+        for &(_, oi) in &order[lo..hi] {
+            let val = build_module(oi);
+            // SAFETY: `order` is a permutation of `0..n`, so `oi` is unique.
+            unsafe {
+                (*(out_ptr as *mut std::mem::MaybeUninit<pdb::Module<'a>>).add(oi)).write(val);
+            }
+        }
+    });
+    // SAFETY: Every slot `0..n` was written exactly once.
+    unsafe {
+        let mut md = std::mem::ManuallyDrop::new(out);
+        Vec::from_raw_parts(md.as_mut_ptr().cast::<pdb::Module<'a>>(), md.len(), md.capacity())
+    }
 }

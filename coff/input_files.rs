@@ -1,6 +1,5 @@
 //! Reading COFF inputs, archives, and their symbol metadata.
 
-use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,7 +16,7 @@ use crate::cache::{
 use crate::coff::*;
 use crate::directives::{DefaultLibraries, locate_in_paths};
 use crate::file_io::{FileStamp, open_input_bytes};
-use crate::hash::fast_hash_bytes;
+use crate::hash::{FastMap, fast_hash_bytes};
 use crate::import_tables::ImportOffer;
 use crate::parallel::parallel_map;
 use crate::resource::{self, ResourceEntry};
@@ -44,7 +43,7 @@ pub(crate) struct Library<'a> {
     /// What an import library offers, keyed by the plain name: a program may
     /// ask for `Sleep` or `__imp_Sleep` and both name the same import. They
     /// are kept so that needing one says which DLL answers it.
-    pub(crate) imports: Arc<HashMap<Vec<u8>, ImportOffer>>,
+    pub(crate) imports: Arc<FastMap<&'a [u8], ImportOffer<'a>>>,
     /// `/WHOLEARCHIVE:` chose this library: every member joins the image
     /// whether or not a name asks for it (`COFF-TEST whole-archive.sh`).
     pub(crate) whole: bool,
@@ -54,7 +53,7 @@ pub(crate) struct Library<'a> {
 
 /// One member of a library, with its object until the member is taken.
 pub(crate) struct Candidate<'a> {
-    pub(crate) name: Vec<u8>,
+    pub(crate) name: &'a [u8],
     /// The member's bytes, kept so the object is read only when the link takes
     /// the member (段階4-TIMING: opening every member of every library cost more
     /// than the whole search that follows it).
@@ -291,7 +290,7 @@ enum LoadedInput<'a> {
         library: Library<'a>,
         thin: bool,
         fallback_objects: Vec<(String, usize)>,
-        directives: Vec<(Vec<u8>, &'a [u8])>,
+        directives: Vec<(&'a [u8], &'a [u8])>,
         trace_msg: Option<String>,
     },
 }
@@ -346,10 +345,10 @@ fn load_archive<'a>(
     let mut members = Vec::with_capacity(parsed.members.len());
     for member in parsed.objects() {
         members.push(Candidate {
-            name: member.name.clone(),
+            name: member.name,
             data: member.data,
             external: (parsed.thin && load_thin_fallback)
-                .then(|| thin_member_path(resolved, &member.name)),
+                .then(|| thin_member_path(resolved, member.name)),
             object: None,
             cached: None,
             taken: false,
@@ -406,19 +405,15 @@ fn load_archive<'a>(
     // An import library's members name imported symbols but hold no
     // code to place. Their names and DLLs are recorded so the link can
     // answer a need with an entry in its import tables.
-    let mut imports = HashMap::new();
+    let mut imports = FastMap::default();
     for member in parsed.members.iter().filter(|m| m.is_import) {
         if let Ok(entry) = import::parse("", member.data)
             && !entry.by_ordinal
             && !entry.name.is_empty()
         {
             imports.insert(
-                entry.name.to_vec(),
-                ImportOffer {
-                    dll: entry.dll.to_vec(),
-                    name: entry.name.to_vec(),
-                    hint: entry.hint,
-                },
+                entry.name,
+                ImportOffer { dll: entry.dll, name: entry.name, hint: entry.hint },
             );
         }
     }
@@ -429,7 +424,7 @@ fn load_archive<'a>(
     let mut directives = Vec::new();
     for member in parsed.members.iter().filter(|m| !m.is_object && !m.is_import) {
         if member.data.starts_with(b"/") {
-            directives.push((member.name.clone(), member.data));
+            directives.push((member.name, member.data));
         }
     }
 
@@ -519,9 +514,9 @@ fn instantiate_archive<'a>(
         .members
         .iter()
         .map(|member| Candidate {
-            name: member.name.clone(),
+            name: member.name,
             data: member.data,
-            external: archive.thin.then(|| thin_member_path(path, &member.name)),
+            external: archive.thin.then(|| thin_member_path(path, member.name)),
             object: member.fallback.as_ref().map(|o| o.object.clone()),
             cached: member.fallback.clone(),
             taken: false,
@@ -629,22 +624,41 @@ pub(crate) fn read_inputs<'a>(
         read_inputs_serial(paths, defaults, inputs, libraries, timers, trace_members);
         return;
     }
-    let resolved = parallel_map(paths, |path| {
+    let resolve_one = |path: &PathBuf, search_paths: &[PathBuf]| {
         let searched = path.components().count() == 1
             && path.extension().is_none_or(|ext| ext.eq_ignore_ascii_case("lib"));
-        let resolved = match path.to_str() {
-            Some(text) if searched => {
-                locate_in_paths(&defaults.paths, text).unwrap_or_else(|| path.clone())
-            }
-            _ => path.clone(),
+        let found = match path.to_str() {
+            Some(text) if searched => locate_in_paths(search_paths, text),
+            _ => None,
         };
+        let missing_searched = searched && found.is_none();
+        let resolved = found.unwrap_or_else(|| path.clone());
         let name = resolved.display().to_string();
         let key = normalize_input_key(&resolved);
-        (resolved, searched, name, key)
-    });
+        (resolved, searched, name, key, missing_searched)
+    };
+    let mut resolved: Vec<_> = if paths.len() < 16 {
+        paths.iter().map(|p| resolve_one(p, &defaults.paths)).collect()
+    } else {
+        parallel_map(paths, |p| resolve_one(p, &defaults.paths))
+    };
+    if defaults.pending_installed_dirs && resolved.iter().any(|r| r.4) {
+        defaults.ensure_installed_dirs();
+        for (path, entry) in paths.iter().zip(resolved.iter_mut()) {
+            if entry.4
+                && let Some(text) = path.to_str()
+                && let Some(found) = locate_in_paths(&defaults.paths, text)
+            {
+                entry.2 = found.display().to_string();
+                entry.3 = normalize_input_key(&found);
+                entry.0 = found;
+                entry.4 = false;
+            }
+        }
+    }
     let mut unique = Vec::new();
     let use_cache = daemon.is_some();
-    for (path, (resolved, searched, name, key)) in paths.iter().zip(resolved) {
+    for (path, (resolved, searched, name, key, _)) in paths.iter().zip(resolved) {
         if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lib")) {
             defaults.mark_given(path);
         }
@@ -825,9 +839,9 @@ fn read_inputs_serial<'a>(
         let mut t_members = timers.start("arch_members");
         for member in parsed.objects() {
             members.push(Candidate {
-                name: member.name.clone(),
+                name: member.name,
                 data: member.data,
-                external: parsed.thin.then(|| thin_member_path(&resolved, &member.name)),
+                external: parsed.thin.then(|| thin_member_path(&resolved, member.name)),
                 object: None,
                 cached: None,
                 taken: false,
@@ -896,19 +910,15 @@ fn read_inputs_serial<'a>(
         // An import library's members name imported symbols but hold no
         // code to place. Their names and DLLs are recorded so the link can
         // answer a need with an entry in its import tables.
-        let mut imports = HashMap::new();
+        let mut imports = FastMap::default();
         for member in parsed.members.iter().filter(|m| m.is_import) {
             if let Ok(entry) = import::parse("", member.data)
                 && !entry.by_ordinal
                 && !entry.name.is_empty()
             {
                 imports.insert(
-                    entry.name.to_vec(),
-                    ImportOffer {
-                        dll: entry.dll.to_vec(),
-                        name: entry.name.to_vec(),
-                        hint: entry.hint,
-                    },
+                    entry.name,
+                    ImportOffer { dll: entry.dll, name: entry.name, hint: entry.hint },
                 );
             }
         }
@@ -969,10 +979,10 @@ pub(crate) fn defines_of_object<'i, 'a>(
         .symbols
         .iter()
         .filter(|s| {
+            // A common is a definition: asking an archive for the name takes
+            // a second definition of it, which is what pulled
+            // `libcmt.lib(tlsdyn.obj)`, a member `lld-link` never reads.
             s.record.storage_class == IMAGE_SYM_CLASS_EXTERNAL
-                // A common is a definition: asking an archive for the name takes
-                // a second definition of it, which is what pulled
-                // `libcmt.lib(tlsdyn.obj)`, a member `lld-link` never reads.
                 && (reader::is_defined(s) || reader::is_common(s))
         })
         .map(|s| s.name)

@@ -163,7 +163,7 @@ mod windows {
                 return true;
             }
             if let Some(path) = arg.to_str().and_then(|s| s.strip_prefix('@'))
-                && std::fs::metadata(path).is_ok_and(|m| m.len() >= 32 * 1024)
+                && std::fs::metadata(path).is_ok_and(|m| m.len() >= 2 * 1024)
             {
                 return true;
             }
@@ -263,13 +263,15 @@ mod windows {
                 &mut pi,
             )
         };
-        // Parent no longer needs `write_h` or thread handle; if spawn failed, clear env var.
+        // Parent no longer needs `write_h` or `DONE_PIPE_ENV`; clear the env
+        // var unconditionally so parent `fast_exit` never calls `notify_parent_done`
+        // on the already-closed `write_h` (which caused 0xC0000008 on Windows).
         unsafe {
             CloseHandle(write_h);
+            SetEnvironmentVariableW(name_w.as_ptr(), null());
         }
         if ok == 0 {
             unsafe {
-                SetEnvironmentVariableW(name_w.as_ptr(), null());
                 CloseHandle(read_h);
             }
             return;
