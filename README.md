@@ -51,31 +51,31 @@ combinations):
 
 **Cold / one-shot builds (`/DEBUG:NONE`)**
 
-| Target (PE size) | `lld-link` | `bald-pe` | `radlink` | MSVC `link` | `mold-link` | `lld` / `mold` |
-|---|---:|---:|---:|---:|---:|---:|
-| `chrome_wer.dll` (0.1 MiB) | 46.3 ms | 37.0 ms | 36.7 ms | 63.0 ms | **31.2 ms** | 1.49x |
-| `sqlite` (1.0 MiB) | 45.9 ms | 33.4 ms | 47.3 ms | 64.9 ms | **32.9 ms** | 1.40x |
-| `chrome.exe` (4.1 MiB) | 198 ms | 208 ms | 201 ms | — | **102 ms** | 1.94x |
-| `rust-selflink` (8.6 MiB) | 156 ms | 86.1 ms | 95.4 ms | 235 ms | **80.8 ms** | 1.93x |
-| `base_unittests.exe` (50 MiB) | 644 ms | 682 ms | 832 ms | — | **358 ms** | 1.80x |
-| `mysqld.exe` (52 MiB) | 595 ms | 483 ms | 546 ms | 1.47 s | **323 ms** | 1.84x |
-| `clang.exe` (123 MiB) | 998 ms | 543 ms | 810 ms | 2.36 s | **428 ms** | 2.33x |
-| `xul.dll` (Firefox, 185 MiB) | 1.69 s | 14.56 s | 2.20 s | FAIL¹ | **917 ms** | 1.84x |
-| `chrome.dll` (492 MiB) | 7.64 s | 8.11 s | 8.12 s | — | **4.08 s** | 1.87x |
-| `_pywrap_tensorflow_common.dll` (1.01 GiB) | 5.12 s | 5.29 s | FAIL² | FAIL³ | **3.36 s** | 1.52x |
+| Target (PE size) | `lld-link` | `bald-pe` | `radlink` | MSVC `link` | `mold-link` | `lld` / `mold` | `native` A/B⁶ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `chrome_wer.dll` (0.1 MiB) | 46.3 ms | 37.0 ms | 36.7 ms | 63.0 ms | **31.2 ms** | 1.49x | +4.1% |
+| `sqlite` (1.0 MiB) | 45.9 ms | 33.4 ms | 47.3 ms | 64.9 ms | **32.9 ms** | 1.40x | -0.9% |
+| `chrome.exe` (4.1 MiB) | 198 ms | 208 ms | 201 ms | — | **102 ms** | 1.94x | -1.7% |
+| `rust-selflink` (8.6 MiB) | 156 ms | 86.1 ms | 95.4 ms | 235 ms | **80.8 ms** | 1.93x | -1.2% |
+| `base_unittests.exe` (50 MiB) | 644 ms | 682 ms | 832 ms | — | **358 ms** | 1.80x | -1.6% |
+| `mysqld.exe` (52 MiB) | 595 ms | 483 ms | 546 ms | 1.47 s | **323 ms** | 1.84x | -0.8% |
+| `clang.exe` (123 MiB) | 998 ms | 543 ms | 810 ms | 2.36 s | **428 ms** | 2.33x | -2.1% |
+| `xul.dll` (Firefox, 185 MiB) | 1.69 s | 14.56 s | 2.20 s | FAIL¹ | **917 ms** | 1.84x | -1.5% |
+| `chrome.dll` (492 MiB) | 7.64 s | 8.11 s | 8.12 s | — | **4.08 s** | 1.87x | -1.1% |
+| `_pywrap_tensorflow_common.dll` (1.01 GiB) | 5.12 s | 5.29 s | FAIL² | FAIL³ | **3.36 s** | 1.52x | -2.0% |
 
 **Cold / one-shot builds (`/DEBUG:GHASH`, with PDB)**
 
-| Target (PE + `mold` PDB size) | `lld-link` | `bald-pe` | `radlink` | `mold-link` | `lld` / `mold` |
-|---|---:|---:|---:|---:|---:|
-| `chrome_wer.dll` (0.1 MiB + 3.2 MiB PDB) | 76.0 ms | 74.5 ms | 51.2 ms | **40.1 ms** | 1.89x |
-| `chrome.exe` (4.1 MiB + 30 MiB PDB) | 326 ms | 382 ms | 275 ms | **133 ms** | 2.44x |
-| `base_unittests.exe` (50 MiB + 207 MiB PDB) | 1.17 s | 945 ms | 1.11 s | **559 ms** | 2.09x |
-| `mysqld.exe` (58 MiB + 323 MiB PDB) | 1.13 s | 778 ms | 757 ms | **631 ms** | 1.80x |
-| `clang.exe` (135 MiB + 823 MiB PDB) | 2.37 s | 1.54 s | 1.40 s | **1.16 s** | 2.05x |
-| `xul.dll` (Firefox, 185 MiB + 1.65 GiB PDB) | 6.30 s | 17.28 s | 5.96 s | **3.36 s** | 1.87x |
-| `chrome.dll` (492 MiB + 2.44 GiB PDB) | 14.22 s | 11.48 s | 11.41 s | **6.49 s** | 2.19x |
-| `_pywrap_tensorflow_common.dll` (1.01 GiB + 7.33 GiB PDB) | FAIL⁴ | FAIL⁵ | FAIL² | **9.96 s** | — |
+| Target (PE + `mold` PDB size) | `lld-link` | `bald-pe` | `radlink` | `mold-link` | `lld` / `mold` | `native` A/B⁶ |
+|---|---:|---:|---:|---:|---:|---:|
+| `chrome_wer.dll` (0.1 MiB + 3.2 MiB PDB) | 76.0 ms | 74.5 ms | 51.2 ms | **40.1 ms** | 1.89x | -1.6% |
+| `chrome.exe` (4.1 MiB + 30 MiB PDB) | 326 ms | 382 ms | 275 ms | **133 ms** | 2.44x | -1.2% |
+| `base_unittests.exe` (50 MiB + 207 MiB PDB) | 1.17 s | 945 ms | 1.11 s | **559 ms** | 2.09x | +1.9% |
+| `mysqld.exe` (58 MiB + 323 MiB PDB) | 1.13 s | 778 ms | 757 ms | **631 ms** | 1.80x | -2.2% |
+| `clang.exe` (135 MiB + 823 MiB PDB) | 2.37 s | 1.54 s | 1.40 s | **1.16 s** | 2.05x | -0.9% |
+| `xul.dll` (Firefox, 185 MiB + 1.65 GiB PDB) | 6.30 s | 17.28 s | 5.96 s | **3.36 s** | 1.87x | -0.0% |
+| `chrome.dll` (492 MiB + 2.44 GiB PDB) | 14.22 s | 11.48 s | 11.41 s | **6.49 s** | 2.19x | -0.4% |
+| `_pywrap_tensorflow_common.dll` (1.01 GiB + 7.33 GiB PDB) | FAIL⁴ | FAIL⁵ | FAIL² | **9.96 s** | — | -1.2% |
 
 - **Geometric mean speedup (shared passing cases):** **1.88x** vs `lld-link`
   (n=17), **1.92x** vs `bald-pe` (n=17; **1.56x** excluding Firefox `xul.dll`),
@@ -85,6 +85,12 @@ combinations):
 - **Output sizes:** `mold-link` produces **4%–26% smaller PDBs** than
   competitors on every `/DEBUG:GHASH` target (e.g., `chrome.dll.pdb`: 2.44 GiB
   vs `lld-link` 2.98 GiB), while PE outputs are ~3%–7% larger.
+- **Opt-in `-C target-cpu=native` (⁶):** Dedicated 5-rep rotated A/B comparing
+  portable `mold-link` vs `RUSTFLAGS="-C target-cpu=native"` on the same Ryzen 9
+  9950X3D. Native was faster in **16/18 cells** with a **0.81% geometric mean
+  reduction** (1.008x, up to **-2.2%** on `mysqld/ghash` and **-2.1%** on
+  `clang/none`) — modest because hot CodeView scanning already uses
+  runtime-dispatched SIMD (`fearless_simd`).
 - ¹ MSVC `link.exe` failed with `LNK1107` on `translator_gn.lib`. ² `radlink`
   emitted a truncated 7.6–8.2 KiB PE stub. ³ MSVC `link.exe` failed with
   `LNK1227` (conflicting weak external). ⁴ `lld-link` failed writing the >4 GiB
