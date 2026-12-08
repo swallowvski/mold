@@ -740,40 +740,11 @@ fn read_debug_types_inner<'a>(
             queue.push(position);
         }
     };
-    let scan_records = |mut bytes: &[u8],
-                        mut dead: &[std::ops::Range<usize>],
-                        queue: &mut Vec<usize>,
-                        reached: &mut Vec<bool>| {
-        let end = bytes.len();
-        while let Some(header) = bytes.first_chunk::<4>() {
-            let whole = 2 + u16::from_le_bytes([header[0], header[1]]) as usize;
-            let (record, rest) = match bytes.split_at_checked(whole) {
-                Some((record, rest)) if whole >= 4 => {
-                    let at = end - bytes.len();
-                    while let Some((span, next)) = dead.split_first() {
-                        if span.end > at {
-                            break;
-                        }
-                        dead = next;
-                    }
-                    if let Some(span) = dead.first()
-                        && span.start <= at
-                    {
-                        let skip = (span.end - at).max(whole).min(bytes.len());
-                        bytes = &bytes[skip..];
-                        continue;
-                    }
-                    (record, rest)
-                }
-                // Keep scanning the remainder of a malformed subsection.
-                _ => (bytes, &[][..]),
-            };
-            for word in record.as_chunks::<4>().0 {
-                offer(u32::from_le_bytes(*word), queue, reached);
-            }
-            bytes = rest;
-        }
-    };
+    let simd_level = fearless_simd::Level::new();
+    let scan_records =
+        |bytes: &[u8], dead: &[std::ops::Range<usize>], queue: &mut Vec<usize>, reached: &mut Vec<bool>| {
+            crate::simd_scan::scan_debug_s_records(simd_level, bytes, dead, list.len(), reached, queue);
+        };
     let mut preparsed = live_ctx.map(|_| PreparsedDebugS::default());
     for section in object.sections.iter().filter(|sec| sec.name == b".debug$S") {
         let Ok(subs) = pdb::subsections(section.contents) else {

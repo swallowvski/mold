@@ -40,5 +40,6 @@ pub mod pdb;
 pub mod reader;
 pub mod relocate;
 pub mod resource;
+pub(crate) mod simd_scan;
 pub(crate) mod symbols;
 pub mod writer;
