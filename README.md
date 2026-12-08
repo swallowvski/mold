@@ -139,6 +139,22 @@ cargo build --locked --release
 
 The executable is `target\release\mold-link.exe`.
 
+> **For speed freaks chasing every last millisecond:** The default build is
+> portable across x64 CPUs (with runtime-dispatched SIMD for hot CodeView
+> paths). If you are building strictly for your own machine and want `rustc` to
+> target your exact CPU instruction set (AVX2, BMI2, AVX-512, etc.), opt in to
+> `-C target-cpu=native` before running `install-mold.ps1`:
+>
+> ```powershell
+> $env:RUSTFLAGS = "-C target-cpu=native"
+> cargo build --locked --release
+> pwsh -File .\install-mold.ps1
+> ```
+>
+> Do not distribute binaries built with `target-cpu=native` to other machines —
+> they may crash with an illegal instruction on CPUs lacking the same
+> extensions.
+
 ### Install `mold-link`
 
 Run the Windows install script right after building:
