@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use mold_common::perf::Timers;
 
-use crate::cmdline::{Args, Command, IcfMode, parse_args, parse_merge, split_response};
+use crate::cmdline::{
+    Args, Command, GuardCf, GuardConfig, IcfMode, parse_args, parse_merge, split_response,
+};
 use crate::coff::*;
 use crate::directives::{DefaultLibraries, split_options, unquote, version_key};
 use crate::exports::{
@@ -319,9 +321,7 @@ fn linker_directives_are_split_the_way_the_format_writes_them() {
             dll_name: None,
             exports: Vec::new(),
             nx_compat: true,
-            guard: None,
-            guard_longjmp: false,
-            guard_ehcont: false,
+            guard: GuardConfig::default(),
             stack: None,
             heap: None,
             base: None,
@@ -955,9 +955,7 @@ fn a_refused_library_stays_refused_however_it_was_asked_for() {
             library_paths: Vec::new(),
             no_default_libs: false,
             nx_compat: true,
-            guard: None,
-            guard_longjmp: false,
-            guard_ehcont: false,
+            guard: GuardConfig::default(),
             stack: None,
             heap: None,
             base: None,
@@ -1100,9 +1098,7 @@ fn a_forced_name_is_asked_once_however_it_was_promised() {
             library_paths: Vec::new(),
             no_default_libs: false,
             nx_compat: true,
-            guard: None,
-            guard_longjmp: false,
-            guard_ehcont: false,
+            guard: GuardConfig::default(),
             stack: None,
             heap: None,
             base: None,
@@ -1540,24 +1536,26 @@ fn guard_options_are_read_as_measured() {
         let mut argv: Vec<&str> = options.to_vec();
         argv.extend_from_slice(&["/ENTRY:answer", "/FIXED", "/OUT:a.exe", "a.obj"]);
         match parse(&argv) {
-            Ok(Command::Link(args)) => (args.guard, args.guard_longjmp, args.guard_ehcont),
+            Ok(Command::Link(args)) => args.guard,
             Ok(_) => panic!("{options:?}: expected a link"),
             Err(err) => panic!("{options:?}: a valid spelling was refused: {err}"),
         }
     };
-    assert_eq!(guard_of(&["/GUARD:CF"]), (Some(true), true, false));
-    assert_eq!(guard_of(&["/guard:cf,ehcont"]), (Some(true), true, true));
-    assert_eq!(guard_of(&["/GUARD:EHCONT"]), (None, false, true));
-    assert_eq!(guard_of(&["/GUARD:CF,EHCONT,NOEHCONT"]), (Some(true), true, false));
-    assert_eq!(guard_of(&["/GUARD:CF,EHCONT,NO"]), (Some(false), false, false));
-    assert_eq!(guard_of(&["/GUARD:CF,NOLONGJMP"]), (Some(true), false, false));
-    assert_eq!(guard_of(&["/GUARD:NOLONGJMP,CF"]), (Some(true), false, false));
-    assert_eq!(guard_of(&["/GUARD:CF,NOLONGJMP", "/GUARD:LONGJMP"]), (Some(true), true, false));
+    let cf = GuardConfig { cf: GuardCf::Enabled { longjmp: true }, ehcont: false };
+    let no_longjmp = GuardConfig { cf: GuardCf::Enabled { longjmp: false }, ehcont: false };
+    assert_eq!(guard_of(&["/GUARD:CF"]), cf);
+    assert_eq!(guard_of(&["/guard:cf,ehcont"]), GuardConfig { ehcont: true, ..cf });
+    assert_eq!(guard_of(&["/GUARD:EHCONT"]), GuardConfig { ehcont: true, ..Default::default() });
+    assert_eq!(guard_of(&["/GUARD:CF,EHCONT,NOEHCONT"]), cf);
     assert_eq!(
-        guard_of(&["/GUARD:CF,NOLONGJMP", "/GUARD:NO", "/GUARD:CF"]),
-        (Some(true), true, false)
+        guard_of(&["/GUARD:CF,EHCONT,NO"]),
+        GuardConfig { cf: GuardCf::Disabled, ehcont: false }
     );
-    assert_eq!(guard_of(&["/GUARD:LONGJMP"]), (None, false, false));
+    assert_eq!(guard_of(&["/GUARD:CF,NOLONGJMP"]), no_longjmp);
+    assert_eq!(guard_of(&["/GUARD:NOLONGJMP,CF"]), no_longjmp);
+    assert_eq!(guard_of(&["/GUARD:CF,NOLONGJMP", "/GUARD:LONGJMP"]), cf);
+    assert_eq!(guard_of(&["/GUARD:CF,NOLONGJMP", "/GUARD:NO", "/GUARD:CF"]), cf);
+    assert_eq!(guard_of(&["/GUARD:LONGJMP"]), GuardConfig::default());
 
     let err =
         parse(&["/GUARD:LONGJUMP", "/ENTRY:answer", "/FIXED", "/OUT:a.exe", "a.obj"]).unwrap_err();

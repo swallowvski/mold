@@ -21,6 +21,63 @@ pub(crate) enum IcfMode {
     All,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) enum GuardCf {
+    #[default]
+    Unspecified,
+    Disabled,
+    Enabled {
+        longjmp: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) struct GuardConfig {
+    pub(crate) cf: GuardCf,
+    pub(crate) ehcont: bool,
+}
+
+impl GuardConfig {
+    pub(crate) fn cf_enabled(self) -> bool {
+        matches!(self.cf, GuardCf::Enabled { .. })
+    }
+
+    pub(crate) fn longjmp_enabled(self) -> bool {
+        matches!(self.cf, GuardCf::Enabled { longjmp: true })
+    }
+}
+
+#[derive(Default)]
+struct GuardFlagsBuilder {
+    cf: Option<bool>,
+    no_longjmp: bool,
+    ehcont: bool,
+}
+
+impl GuardFlagsBuilder {
+    fn apply(&mut self, option: &str) -> Result<(), String> {
+        match option {
+            "CF" => self.cf = Some(true),
+            "NO" => *self = Self { cf: Some(false), ..Self::default() },
+            "EHCONT" => self.ehcont = true,
+            "NOEHCONT" => self.ehcont = false,
+            "LONGJMP" => self.no_longjmp = false,
+            "NOLONGJMP" => self.no_longjmp = true,
+            other => return Err(format!("mold-link: invalid argument to /guard: {other}")),
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> GuardConfig {
+        let cf = match self.cf {
+            None => GuardCf::Unspecified,
+            Some(false) => GuardCf::Disabled,
+            Some(true) => GuardCf::Enabled { longjmp: !self.no_longjmp },
+        };
+        GuardConfig { cf, ehcont: self.ehcont }
+    }
+}
+
 /// Options for a PE/COFF link.
 #[derive(Debug)]
 pub(crate) struct Args {
@@ -118,14 +175,7 @@ pub(crate) struct Args {
     /// told otherwise, as `lld-link` has it set by default (measured `0x8160`
     /// with nothing said, `0x8060` for `/NXCOMPAT:NO`).
     pub(crate) nx_compat: bool,
-    /// `/GUARD:CF` (true) or `/GUARD:NO` (false); absent says nothing.
-    pub(crate) guard: Option<bool>,
-    /// Whether `/GUARD:CF` emits the longjmp target table (`true` by default
-    /// under `/GUARD:CF`, disabled by `/GUARD:NOLONGJMP`, re-enabled by
-    /// `/GUARD:LONGJMP`).
-    pub(crate) guard_longjmp: bool,
-    /// Whether `/GUARD:EHCONT` enables an EH continuation table.
-    pub(crate) guard_ehcont: bool,
+    pub(crate) guard: GuardConfig,
     /// `/STACK:<reserve>[,<commit>]`: the stack sizes written to the header.
     /// One mention sets both fields of the pair: a commit left unsaid -- or
     /// dropped by a trailing comma -- falls back to the default page, so a
@@ -216,8 +266,6 @@ impl Args {
             no_default_libs,
             nx_compat,
             guard,
-            guard_longjmp,
-            guard_ehcont,
             stack,
             heap,
             base,
@@ -575,9 +623,7 @@ where
         library_paths: Vec::new(),
         no_default_libs: false,
         nx_compat: true,
-        guard: None,
-        guard_longjmp: false,
-        guard_ehcont: false,
+        guard: GuardConfig::default(),
         stack: None,
         heap: None,
         base: None,
@@ -593,7 +639,7 @@ where
         wx: false,
     };
 
-    let mut guard_longjmp_opt: Option<bool> = None;
+    let mut guard = GuardFlagsBuilder::default();
 
     // Response files first: everything after this point sees one flat list of
     // arguments, whichever file each came from.
@@ -937,21 +983,7 @@ where
                     );
                 };
                 for option in value.to_ascii_uppercase().split(',') {
-                    match option {
-                        "CF" => a.guard = Some(true),
-                        "NO" => {
-                            a.guard = Some(false);
-                            a.guard_ehcont = false;
-                            guard_longjmp_opt = None;
-                        }
-                        "EHCONT" => a.guard_ehcont = true,
-                        "NOEHCONT" => a.guard_ehcont = false,
-                        "LONGJMP" => guard_longjmp_opt = Some(true),
-                        "NOLONGJMP" => guard_longjmp_opt = Some(false),
-                        other => {
-                            return Err(format!("mold-link: invalid argument to /guard: {other}"));
-                        }
-                    }
+                    guard.apply(option)?;
                 }
             }
             "LIBPATH" => a.library_paths.push(PathBuf::from(need()?)),
@@ -1182,7 +1214,7 @@ where
         }
     }
 
-    a.guard_longjmp = a.guard == Some(true) && guard_longjmp_opt.unwrap_or(true);
+    a.guard = guard.finish();
 
     if a.inputs.is_empty() {
         return Err("mold-link: no input files".to_owned());

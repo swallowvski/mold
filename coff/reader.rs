@@ -43,6 +43,44 @@ macro_rules! read_error {
     };
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObjectFlavor {
+    Standard,
+    /// 32-bit section numbers and 20-byte symbol and auxiliary records.
+    BigObj,
+}
+
+impl ObjectFlavor {
+    fn symbol_record_size(self) -> usize {
+        match self {
+            Self::Standard => size_of::<SymbolRecord>(),
+            Self::BigObj => size_of::<SymbolRecordBigObj>(),
+        }
+    }
+}
+
+enum WeakSearchKind {
+    NoLibrary,
+    Library,
+    Alias,
+    Other,
+}
+
+impl WeakSearchKind {
+    fn from_bits(bits: u32) -> Self {
+        match bits & 0xf {
+            IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY => Self::NoLibrary,
+            IMAGE_WEAK_EXTERN_SEARCH_LIBRARY => Self::Library,
+            IMAGE_WEAK_EXTERN_SEARCH_ALIAS => Self::Alias,
+            _ => Self::Other,
+        }
+    }
+
+    fn suppresses_library(self) -> bool {
+        matches!(self, Self::NoLibrary | Self::Alias)
+    }
+}
+
 /// An AMD64 COFF object read from the bytes of a file. The sections,
 /// symbols and relocations are views into those bytes, which therefore
 /// have to outlive the object, as in the ELF and Mach-O readers.
@@ -50,9 +88,7 @@ macro_rules! read_error {
 pub struct Object<'a> {
     pub machine: u16,
     pub characteristics: u16,
-    /// True when the object uses the COFF BigObj format (`ANON_OBJECT_HEADER_BIGOBJ`,
-    /// 20-byte symbol/aux records with 32-bit section numbers and `HighNumber`).
-    pub is_bigobj: bool,
+    pub flavor: ObjectFlavor,
     /// The section headers, in file order. A section's COFF number is its
     /// index plus one, since zero names the undefined pseudo-section that
     /// a symbol record uses for a symbol this file does not define.
@@ -70,6 +106,23 @@ pub struct Object<'a> {
 }
 
 impl<'a> Object<'a> {
+    pub fn is_bigobj(&self) -> bool {
+        self.flavor == ObjectFlavor::BigObj
+    }
+
+    /// Reads the selection and associated section number from a section definition auxiliary record.
+    pub(crate) fn comdat_aux_fields(&self, aux: &[u8]) -> (u16, usize) {
+        let lo = u16::from_le_bytes([aux[12], aux[13]]);
+        let hi = if self.is_bigobj()
+            && let Some([a, b]) = aux.get(16..18)
+        {
+            u16::from_le_bytes([*a, *b])
+        } else {
+            0
+        };
+        (u16::from(aux[14]), ((u32::from(hi) << 16) | u32::from(lo)) as usize)
+    }
+
     /// The symbol a record index names -- a relocation's
     /// `symbol_table_index`, or an auxiliary record's reference to another
     /// symbol. The index counts every record, auxiliary ones included,
@@ -86,17 +139,6 @@ impl<'a> Object<'a> {
         self.symbols.get(pos as usize)
     }
 
-    /// The weak externals this object carries, as pairs of the name it asks
-    /// for and the name to answer it with. A weak external is a reference
-    /// written into the symbol table rather than a relocation: the object
-    /// wants a name that nothing here necessarily defines, and the auxiliary
-    /// record names the alternate by its index in the symbol table.
-    ///
-    /// `cl.exe` points at the alternate itself -- in `libcmt.lib`,
-    /// `??_Etype_info@@UEAAPEAXI@Z` (weak) points at
-    /// `??_Gtype_info@@UEAAPEAXI@Z`, defined two records earlier in the same
-    /// member. Clang can instead name an absolute default or an undefined
-    /// external that another object defines.
     /// The common definitions this object carries, as name and size in bytes.
     /// A link has to give one name as much room as the largest request asks
     /// for, and nothing else can answer the name.
@@ -108,54 +150,59 @@ impl<'a> Object<'a> {
             .collect()
     }
 
+    /// The weak externals this object carries, as pairs of the name it asks
+    /// for and the name to answer it with. A weak external is a reference
+    /// written into the symbol table rather than a relocation: the object
+    /// wants a name that nothing here necessarily defines, and the auxiliary
+    /// record names the alternate by its index in the symbol table.
+    ///
+    /// `cl.exe` points at the alternate itself -- in `libcmt.lib`,
+    /// `??_Etype_info@@UEAAPEAXI@Z` (weak) points at
+    /// `??_Gtype_info@@UEAAPEAXI@Z`, defined two records earlier in the same
+    /// member. Clang can instead name an absolute default or an undefined
+    /// external that another object defines.
     pub fn weak_externals(&self) -> Vec<(&'a [u8], &'a [u8])> {
-        let mut out = Vec::new();
-        for sym in &self.symbols {
+        self.weak_entries().map(|(name, alternate, _)| (name, alternate)).collect()
+    }
+
+    fn weak_entries(&self) -> impl Iterator<Item = (&'a [u8], &'a [u8], WeakSearchKind)> {
+        self.symbols.iter().filter_map(|sym| {
             if sym.record.storage_class != IMAGE_SYM_CLASS_WEAK_EXTERNAL || sym.name.is_empty() {
-                continue;
+                return None;
             }
-            let Some(aux) = sym.aux.get(0..4) else { continue };
-            let index = u32::from_le_bytes([aux[0], aux[1], aux[2], aux[3]]) as usize;
-            let Some(alternate) = self.symbol_at(index) else { continue };
+            let index = u32::from_le_bytes(*sym.aux.first_chunk()?) as usize;
+            let alternate = self.symbol_at(index)?;
             // IMAGE_SYM_ABSOLUTE (-1), including Clang's value-0 `.weak`
             // defaults, resolves to a constant target as in link.exe and
             // lld-link. Undefined external aliases can be defined elsewhere.
             // IMAGE_SYM_DEBUG (-2) is not a symbol target.
             if alternate.record.section_number.get() == IMAGE_SYM_DEBUG || alternate.name.is_empty()
             {
-                continue;
+                return None;
             }
-            out.push((sym.name, alternate.name));
-        }
-        out
+            let kind = match sym.aux.get(4..8) {
+                Some([a, b, c, d]) => {
+                    WeakSearchKind::from_bits(u32::from_le_bytes([*a, *b, *c, *d]))
+                }
+                _ => WeakSearchKind::Other,
+            };
+            Some((sym.name, alternate.name, kind))
+        })
     }
 
     /// Weak externals whose auxiliary record names a valid alternate symbol and
     /// carries `SEARCH_NOLIBRARY` (1) or `SEARCH_ALIAS` (3), which suppress
     /// archive lookup for the weak symbol itself once this object is in the link.
     pub fn weak_nolib_externals(&self) -> Vec<&'a [u8]> {
-        let mut out = Vec::new();
-        for sym in &self.symbols {
-            if sym.record.storage_class != IMAGE_SYM_CLASS_WEAK_EXTERNAL || sym.name.is_empty() {
-                continue;
-            }
-            let Some(aux) = sym.aux.get(0..8) else { continue };
-            let search = u32::from_le_bytes([aux[4], aux[5], aux[6], aux[7]]) & 0xf;
-            if !matches!(
-                search,
-                IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY | IMAGE_WEAK_EXTERN_SEARCH_ALIAS
-            ) {
-                continue;
-            }
-            let index = u32::from_le_bytes([aux[0], aux[1], aux[2], aux[3]]) as usize;
-            let Some(alternate) = self.symbol_at(index) else { continue };
-            if alternate.record.section_number.get() == IMAGE_SYM_DEBUG || alternate.name.is_empty()
-            {
-                continue;
-            }
-            out.push(sym.name);
+        self.weak_entries()
+            .filter_map(|(name, _, kind)| kind.suppresses_library().then_some(name))
+            .collect()
+    }
+
+    pub(crate) fn for_each_weak_external(&self, mut collect: impl FnMut(&'a [u8], &'a [u8], bool)) {
+        for (name, alternate, kind) in self.weak_entries() {
+            collect(name, alternate, kind.suppresses_library());
         }
-        out
     }
 }
 
@@ -211,6 +258,27 @@ pub fn is_common(sym: &Symbol<'_>) -> bool {
         && sym.record.storage_class == IMAGE_SYM_CLASS_EXTERNAL
 }
 
+struct ObjectHeaderPlan {
+    flavor: ObjectFlavor,
+    machine: u16,
+    characteristics: u16,
+    num_sections: usize,
+    shdr_off: usize,
+    sym_off: usize,
+    num_syms: usize,
+}
+
+fn check_machine(name: &str, machine: u16) -> Result<(), ReadError> {
+    if machine != IMAGE_FILE_MACHINE_AMD64 && machine != IMAGE_FILE_MACHINE_UNKNOWN {
+        let known = machine_name(machine).unwrap_or("unknown");
+        return Err(read_error!(
+            name,
+            "unsupported machine {known} ({machine:#06x}): the COFF backend reads AMD64 objects"
+        ));
+    }
+    Ok(())
+}
+
 /// Reads the object in `bytes`, quoting `name` in diagnostics.
 pub fn parse<'a>(name: &str, bytes: &'a [u8]) -> Result<Object<'a>, ReadError> {
     if bytes.len() < size_of::<FileHeader>() {
@@ -221,45 +289,31 @@ pub fn parse<'a>(name: &str, bytes: &'a [u8]) -> Result<Object<'a>, ReadError> {
         ));
     }
 
-    let (
-        is_big,
+    let ObjectHeaderPlan {
+        flavor,
         machine,
         characteristics,
         num_sections,
         shdr_off,
         sym_off,
         num_syms,
-        sym_record_size,
-    ) = if is_bigobj(bytes) {
+    } = if is_bigobj(bytes) {
         let file = record_from_bytes::<AnonObjectHeaderBigObj>(bytes);
         let machine = file.machine.get();
-        if machine != IMAGE_FILE_MACHINE_AMD64 && machine != IMAGE_FILE_MACHINE_UNKNOWN {
-            let known = machine_name(machine).unwrap_or("unknown");
-            return Err(read_error!(
-                name,
-                "unsupported machine {known} ({machine:#06x}): the COFF backend reads AMD64 objects"
-            ));
-        }
-        (
-            true,
+        check_machine(name, machine)?;
+        ObjectHeaderPlan {
+            flavor: ObjectFlavor::BigObj,
             machine,
-            0u16,
-            file.number_of_sections.get() as usize,
-            size_of::<AnonObjectHeaderBigObj>(),
-            file.pointer_to_symbol_table.get() as usize,
-            file.number_of_symbols.get() as usize,
-            size_of::<SymbolRecordBigObj>(),
-        )
+            characteristics: 0,
+            num_sections: file.number_of_sections.get() as usize,
+            shdr_off: size_of::<AnonObjectHeaderBigObj>(),
+            sym_off: file.pointer_to_symbol_table.get() as usize,
+            num_syms: file.number_of_symbols.get() as usize,
+        }
     } else {
         let file = record_from_bytes::<FileHeader>(bytes);
         let machine = file.machine.get();
-        if machine != IMAGE_FILE_MACHINE_AMD64 && machine != IMAGE_FILE_MACHINE_UNKNOWN {
-            let known = machine_name(machine).unwrap_or("unknown");
-            return Err(read_error!(
-                name,
-                "unsupported machine {known} ({machine:#06x}): the COFF backend reads AMD64 objects"
-            ));
-        }
+        check_machine(name, machine)?;
         let characteristics = file.characteristics.get();
         if characteristics & (IMAGE_FILE_BYTES_REVERSED_LO | IMAGE_FILE_BYTES_REVERSED_HI) != 0 {
             return Err(read_error!(name, "byte-reversed COFF objects are not supported"));
@@ -275,16 +329,15 @@ pub fn parse<'a>(name: &str, bytes: &'a [u8]) -> Result<Object<'a>, ReadError> {
                  the file header"
             ));
         }
-        (
-            false,
+        ObjectHeaderPlan {
+            flavor: ObjectFlavor::Standard,
             machine,
             characteristics,
-            file.number_of_sections.get() as usize,
-            size_of::<FileHeader>(),
-            file.pointer_to_symbol_table.get() as usize,
-            file.number_of_symbols.get() as usize,
-            size_of::<SymbolRecord>(),
-        )
+            num_sections: file.number_of_sections.get() as usize,
+            shdr_off: size_of::<FileHeader>(),
+            sym_off: file.pointer_to_symbol_table.get() as usize,
+            num_syms: file.number_of_symbols.get() as usize,
+        }
     };
 
     let shdrs_len = num_sections.checked_mul(size_of::<SectionHeader>()).ok_or_else(|| {
@@ -298,9 +351,9 @@ pub fn parse<'a>(name: &str, bytes: &'a [u8]) -> Result<Object<'a>, ReadError> {
         "the section header table",
     )?);
 
-    let sym_len = num_syms.checked_mul(sym_record_size).ok_or_else(|| {
-        read_error!(name, "the symbol count {num_syms} is too large")
-    })?;
+    let sym_len = num_syms
+        .checked_mul(flavor.symbol_record_size())
+        .ok_or_else(|| read_error!(name, "the symbol count {num_syms} is too large"))?;
 
     let (sym_bytes, string_table) = if sym_off == 0 && num_syms == 0 {
         (&[][..], &[][..])
@@ -320,19 +373,18 @@ pub fn parse<'a>(name: &str, bytes: &'a [u8]) -> Result<Object<'a>, ReadError> {
         (sym_bytes, slice_at(name, bytes, table_off, table_len, "the string table")?)
     };
 
-    let (symbols, sym_index_to_pos) = if is_big {
-        let records = records_from_bytes::<SymbolRecordBigObj>(sym_bytes);
-        read_symbols_bigobj(name, sym_bytes, records, string_table)?
-    } else {
-        let records = records_from_bytes::<SymbolRecord>(sym_bytes);
-        read_symbols(name, sym_bytes, records, string_table)?
+    let (symbols, sym_index_to_pos) = match flavor {
+        ObjectFlavor::Standard => read_symbols_impl::<SymbolRecord>(name, sym_bytes, string_table)?,
+        ObjectFlavor::BigObj => {
+            read_symbols_impl::<SymbolRecordBigObj>(name, sym_bytes, string_table)?
+        }
     };
     let sections = read_sections(name, bytes, shdrs, num_syms, string_table)?;
 
     Ok(Object {
         machine,
         characteristics,
-        is_bigobj: is_big,
+        flavor,
         sections,
         symbols,
         sym_index_to_pos,
@@ -340,73 +392,59 @@ pub fn parse<'a>(name: &str, bytes: &'a [u8]) -> Result<Object<'a>, ReadError> {
     })
 }
 
-/// Walks standard 18-byte symbol records, taking each symbol's auxiliary
-/// records with it and resolving names from the string table when needed.
-fn read_symbols<'a>(
-    name: &str,
-    sym_bytes: &'a [u8],
-    records: &'a [SymbolRecord],
-    string_table: &'a [u8],
-) -> Result<(Vec<Symbol<'a>>, Vec<u32>), ReadError> {
-    let mut symbols = Vec::with_capacity(records.len() * 3 / 4 + 8);
-    let mut sym_index_to_pos = Vec::with_capacity(records.len());
-    let mut i = 0;
-    while i < records.len() {
-        let record = &records[i];
-        let num_aux = record.number_of_aux_symbols as usize;
-        if i + num_aux >= records.len() {
-            return Err(read_error!(
-                name,
-                "the symbol {} has {num_aux} auxiliary records, but only {} records are left in \
-                 the symbol table",
-                display(symbol_name_bytes(name, &record.name, string_table)?),
-                records.len() - i - 1
-            ));
-        }
-        let aux = &sym_bytes
-            [(i + 1) * size_of::<SymbolRecord>()..(i + 1 + num_aux) * size_of::<SymbolRecord>()];
-        sym_index_to_pos.push(symbols.len() as u32);
-        symbols.push(Symbol {
-            index: i,
-            name: symbol_name_bytes(name, &record.name, string_table)?,
-            record: ParsedSymbolRecord::from(record),
-            aux,
-        });
-        i += num_aux + 1;
-        sym_index_to_pos.resize(i, u32::MAX);
-    }
-    Ok((symbols, sym_index_to_pos))
+trait RawSymbolRecord: FileRecord {
+    fn name_and_aux_count(&self) -> (&[u8; 8], usize);
+    fn parse(&self) -> ParsedSymbolRecord;
 }
 
-/// Walks 20-byte BigObj symbol records (`SymbolRecordBigObj`).
-fn read_symbols_bigobj<'a>(
+impl RawSymbolRecord for SymbolRecord {
+    fn name_and_aux_count(&self) -> (&[u8; 8], usize) {
+        (&self.name, usize::from(self.number_of_aux_symbols))
+    }
+
+    fn parse(&self) -> ParsedSymbolRecord {
+        self.into()
+    }
+}
+
+impl RawSymbolRecord for SymbolRecordBigObj {
+    fn name_and_aux_count(&self) -> (&[u8; 8], usize) {
+        (&self.name, usize::from(self.number_of_aux_symbols))
+    }
+
+    fn parse(&self) -> ParsedSymbolRecord {
+        self.into()
+    }
+}
+
+/// Takes each symbol's auxiliary records with it and resolves its name.
+fn read_symbols_impl<'a, R: RawSymbolRecord>(
     name: &str,
     sym_bytes: &'a [u8],
-    records: &'a [SymbolRecordBigObj],
     string_table: &'a [u8],
 ) -> Result<(Vec<Symbol<'a>>, Vec<u32>), ReadError> {
+    let records = records_from_bytes::<R>(sym_bytes);
     let mut symbols = Vec::with_capacity(records.len() * 3 / 4 + 8);
     let mut sym_index_to_pos = Vec::with_capacity(records.len());
     let mut i = 0;
     while i < records.len() {
         let record = &records[i];
-        let num_aux = record.number_of_aux_symbols as usize;
+        let (raw_name, num_aux) = record.name_and_aux_count();
         if i + num_aux >= records.len() {
             return Err(read_error!(
                 name,
                 "the symbol {} has {num_aux} auxiliary records, but only {} records are left in \
                  the symbol table",
-                display(symbol_name_bytes(name, &record.name, string_table)?),
+                display(symbol_name_bytes(name, raw_name, string_table)?),
                 records.len() - i - 1
             ));
         }
-        let aux = &sym_bytes[(i + 1) * size_of::<SymbolRecordBigObj>()
-            ..(i + 1 + num_aux) * size_of::<SymbolRecordBigObj>()];
+        let aux = &sym_bytes[(i + 1) * size_of::<R>()..(i + 1 + num_aux) * size_of::<R>()];
         sym_index_to_pos.push(symbols.len() as u32);
         symbols.push(Symbol {
             index: i,
-            name: symbol_name_bytes(name, &record.name, string_table)?,
-            record: ParsedSymbolRecord::from(record),
+            name: symbol_name_bytes(name, raw_name, string_table)?,
+            record: record.parse(),
             aux,
         });
         i += num_aux + 1;
@@ -1273,7 +1311,7 @@ mod tests {
         assert_eq!(obj.symbols[0].name, b"bigsym");
         assert_eq!(obj.symbols[0].record.section_number.get(), 2);
         assert_eq!(obj.symbols[0].aux.len(), 20);
-        assert!(obj.is_bigobj);
+        assert!(obj.is_bigobj());
     }
 
     #[test]
@@ -1367,6 +1405,9 @@ mod tests {
             // index 10..11: IMAGE_SYM_DEBUG target -> excluded
             mk_sym(b"w_dbg\0\0\0", 0, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1),
             mk_aux(1, IMAGE_WEAK_EXTERN_SEARCH_ALIAS),
+            // index 12..13: an unknown search kind still supplies an alternate.
+            mk_sym(b"w_other\0", 0, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1),
+            mk_aux(0, 0xf),
         ];
         bytes[12..16].copy_from_slice(&(records.len() as u32).to_le_bytes());
         for r in records {
@@ -1375,9 +1416,16 @@ mod tests {
         bytes.extend_from_slice(&4u32.to_le_bytes());
 
         let obj = parse("weak_nolib.obj", &bytes).unwrap();
+        let target = b"target".as_slice();
         assert_eq!(
-            obj.weak_nolib_externals(),
-            vec![b"w_nolib".as_slice(), b"w_alias".as_slice()]
+            obj.weak_externals(),
+            [
+                (b"w_nolib".as_slice(), target),
+                (b"w_lib".as_slice(), target),
+                (b"w_alias".as_slice(), target),
+                (b"w_other".as_slice(), target),
+            ]
         );
+        assert_eq!(obj.weak_nolib_externals(), [b"w_nolib".as_slice(), b"w_alias".as_slice()]);
     }
 }

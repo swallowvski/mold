@@ -138,17 +138,7 @@ pub(crate) fn drop_unreachable<'a>(
                     return hit;
                 }
                 if section > 0 {
-                    let mut head_si = (section - 1) as usize;
-                    for _ in 0..8 {
-                        let Some(parent) = comdats[oi]
-                            .get(head_si)
-                            .and_then(Option::as_ref)
-                            .and_then(|g| g.parent)
-                        else {
-                            break;
-                        };
-                        head_si = parent;
-                    }
+                    let head_si = comdat::head_of(&comdats[oi], (section - 1) as usize);
                     let key_id =
                         sym_table.comdat_key_ids[oi].get(head_si).copied().unwrap_or(NO_SYM);
                     if key_id != NO_SYM

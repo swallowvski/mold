@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 use xxhash_rust::xxh3;
 
 use crate::archive_selection::CachedSelection;
+pub(crate) use crate::comdat::MAX_ASSOC_DEPTH as COMDAT_DEPTH;
 use crate::debug::{CachedTypeMerge, read_debug_types};
 use crate::file_io::{FileStamp, read_owned_bytes};
 use crate::hash::{FastMap, fast_hash_bytes};
@@ -23,7 +24,6 @@ pub(crate) type DefinedExternals<'a> = [(u64, &'a [u8])];
 pub(crate) type ObjectReferences<'a> = [(u64, &'a [u8], bool)];
 pub(crate) type WeakExternals<'a> = [(&'a [u8], &'a [u8])];
 pub(crate) type ArchiveSymbols<'a> = Vec<(u64, &'a [u8], usize)>;
-pub(crate) const COMDAT_DEPTH: u8 = 8;
 
 pub(crate) struct CachedDebugTypes {
     pub(crate) records: Vec<&'static [u8]>,
@@ -48,8 +48,16 @@ pub(crate) struct CachedObject {
 impl CachedObject {
     pub(crate) fn new(object: Arc<reader::Object<'static>>, backing: Arc<[u8]>) -> Self {
         let drectves = extract_drectves(&object);
-        let weaks = object.weak_externals().into_boxed_slice();
-        let weak_nolibs = object.weak_nolib_externals().into_boxed_slice();
+        let mut weaks = Vec::new();
+        let mut weak_nolibs = Vec::new();
+        object.for_each_weak_external(|name, alternate, suppresses_library| {
+            weaks.push((name, alternate));
+            if suppresses_library {
+                weak_nolibs.push(name);
+            }
+        });
+        let weaks = weaks.into_boxed_slice();
+        let weak_nolibs = weak_nolibs.into_boxed_slice();
         let defined_exts: Box<DefinedExternals<'static>> =
             defines_of_object(&object).map(|name| (fast_hash_bytes(name), name)).collect();
         let refs: Box<ObjectReferences<'static>> = references_of_object(&object)

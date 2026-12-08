@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::cmdline::GuardConfig;
 use crate::coff::*;
 use crate::context::Link;
 use crate::exports::ExportSpec;
@@ -20,6 +21,14 @@ pub(crate) fn is_guard_metadata_section(name: &[u8]) -> bool {
 
 type GuardTable = (usize, usize, Vec<(usize, u32)>);
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum GuardKind {
+    Gfids,
+    Giats,
+    Gljmp,
+    Gehcont,
+}
+
 pub(crate) struct GuardTables {
     tables: Vec<GuardTable>,
 }
@@ -31,23 +40,23 @@ pub(crate) fn build_guard_tables<'a>(
     provided: &mut HashMap<Vec<u8>, Definition>,
     entry: Option<writer::EntryRef>,
     exports: &[ExportSpec],
-    guard_cf: bool,
-    guard_longjmp: bool,
-    guard_ehcont: bool,
+    guard: GuardConfig,
     delay: Option<&DelayImportPlan>,
 ) -> GuardTables {
+    let guard_cf = guard.cf_enabled();
+    let guard_longjmp = guard.longjmp_enabled();
     let mut lists: [Vec<(usize, u32)>; 4] = Default::default();
-    if guard_cf || guard_ehcont {
+    if guard_cf || guard.ehcont {
         let objects: Vec<usize> = (0..link.inputs.len()).collect();
         let per_obj = parallel_map(&objects, |&oi| {
             let input = &link.inputs[oi];
             let mut local: [Vec<(usize, u32)>; 4] = Default::default();
             for sec in &input.object.sections {
                 let kind = match sec.name {
-                    b".gfids$y" if guard_cf => 0,
-                    b".giats$y" if guard_cf => 1,
-                    b".gljmp$y" if guard_cf && guard_longjmp => 2,
-                    b".gehcont$y" if guard_ehcont => 3,
+                    b".gfids$y" if guard_cf => GuardKind::Gfids,
+                    b".giats$y" if guard_cf => GuardKind::Giats,
+                    b".gljmp$y" if guard_longjmp => GuardKind::Gljmp,
+                    b".gehcont$y" if guard.ehcont => GuardKind::Gehcont,
                     _ => continue,
                 };
                 for &bytes in sec.contents.as_chunks::<4>().0 {
@@ -59,12 +68,12 @@ pub(crate) fn build_guard_tables<'a>(
                         continue;
                     };
                     if target.section < link.sections.len()
-                        && (kind == 1
+                        && (kind == GuardKind::Giats
                             || link.sections[target.section].characteristics
                                 & IMAGE_SCN_MEM_EXECUTE
                                 != 0)
                     {
-                        local[kind].push((target.section, target.offset));
+                        local[kind as usize].push((target.section, target.offset));
                     }
                 }
             }
@@ -78,7 +87,7 @@ pub(crate) fn build_guard_tables<'a>(
     }
     if guard_cf {
         if let Some(plan) = delay {
-            lists[0].extend_from_slice(&plan.fids);
+            lists[GuardKind::Gfids as usize].extend_from_slice(&plan.fids);
         }
         if let Some(e) = entry
             && link
@@ -86,7 +95,7 @@ pub(crate) fn build_guard_tables<'a>(
                 .get(e.section)
                 .is_some_and(|s| s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0)
         {
-            lists[0].push((e.section, e.offset));
+            lists[GuardKind::Gfids as usize].push((e.section, e.offset));
         }
         for export in exports {
             let name = if export.internal.is_empty() { &export.external } else { &export.internal };
@@ -97,7 +106,7 @@ pub(crate) fn build_guard_tables<'a>(
                     .get(def.section)
                     .is_some_and(|s| s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0)
             {
-                lists[0].push((def.section, def.offset));
+                lists[GuardKind::Gfids as usize].push((def.section, def.offset));
             }
         }
     }
@@ -105,12 +114,9 @@ pub(crate) fn build_guard_tables<'a>(
         entries.sort_unstable();
         entries.dedup();
     }
-    let mut flags = if guard_cf {
-        0x100 | 0x400 | if guard_longjmp { 0x10000 } else { 0 }
-    } else {
-        0
-    };
-    if guard_ehcont && !lists[3].is_empty() {
+    let mut flags =
+        if guard_cf { 0x100 | 0x400 | if guard_longjmp { 0x10000 } else { 0 } } else { 0 };
+    if guard.ehcont && !lists[GuardKind::Gehcont as usize].is_empty() {
         flags |= 0x400000;
     }
     let mut result = GuardTables { tables: Vec::new() };

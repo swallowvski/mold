@@ -40,6 +40,25 @@ use crate::symbols::{
 };
 use crate::{implib, pdb, relocate, writer};
 
+#[derive(Clone, Copy)]
+enum LocalImpTarget {
+    Constant(u32),
+    Absolute(u32),
+    Section { gi: usize, offset: u32 },
+}
+
+impl LocalImpTarget {
+    fn from_definition(def: &Definition, section_count: usize) -> Option<Self> {
+        let offset = def.offset;
+        match def.section {
+            relocate::CONSTANT => Some(Self::Constant(offset)),
+            relocate::ABSOLUTE => Some(Self::Absolute(offset)),
+            gi if gi < section_count => Some(Self::Section { gi, offset }),
+            _ => None,
+        }
+    }
+}
+
 /// Runs the linker with the current process's command line.
 pub fn main() {
     let mut args = std::env::args_os();
@@ -294,7 +313,7 @@ fn link_request(
                 &mut defaults,
                 &entry_name,
                 &args.delay_loads,
-                args.guard == Some(true),
+                args.guard.cf_enabled(),
                 &timers,
                 None,
             ),
@@ -365,7 +384,7 @@ fn link_request(
     // survive `/OPT:REF`.
     let mut roots: Vec<Vec<u8>> = vec![entry_name.clone().into_bytes()];
     roots.extend(defaults.forces.iter().cloned());
-    if args.guard == Some(true) {
+    if args.guard.cf_enabled() {
         roots.push(b"_load_config_used".to_vec());
     }
     if imports.iter().any(|i| i.delay) {
@@ -687,20 +706,18 @@ fn link_request(
     // TensorFlow), synthesize an 8-byte pointer slot in `.rdata` pointing to
     // `<sym>` (with a DIR64 base relocation unless `<sym>` is a constant),
     // matching `link.exe` and `lld-link`.
-    let mut local_imp_slots: Vec<(usize, u32, Definition)> = Vec::new();
+    let mut local_imp_slots: Vec<(usize, u32, LocalImpTarget)> = Vec::new();
     {
-        let mut candidates: FastMap<SymId, (&[u8], Definition)> = FastMap::default();
+        let mut candidates: FastMap<SymId, (&[u8], LocalImpTarget)> = FastMap::default();
         for (id, &name) in link.sym_table.names.iter().enumerate() {
             let Some(plain) = name.strip_prefix(b"__imp_") else { continue };
             if definitions.get(name).is_some() || provided.contains_key(name) {
                 continue;
             }
-            if let Some(&target_def) = definitions.get(plain).or_else(|| provided.get(plain))
-                && (target_def.section < link.sections.len()
-                    || target_def.section == relocate::ABSOLUTE
-                    || target_def.section == relocate::CONSTANT)
+            if let Some(def) = definitions.get(plain).or_else(|| provided.get(plain))
+                && let Some(target) = LocalImpTarget::from_definition(def, link.sections.len())
             {
-                candidates.insert(id as SymId, (name, target_def));
+                candidates.insert(id as SymId, (name, target));
             }
         }
         if !candidates.is_empty() {
@@ -765,7 +782,7 @@ fn link_request(
                 link.sections[rdata].contents.resize(new_len, 0);
                 local_imp_slots.reserve(sorted_ids.len());
                 for (idx, id) in sorted_ids.into_iter().enumerate() {
-                    let (imp_name, target_def) = candidates[&id];
+                    let (imp_name, target) = candidates[&id];
                     let slot_off = (base + idx * 8) as u32;
                     provided.insert(
                         imp_name.to_vec(),
@@ -776,7 +793,7 @@ fn link_request(
                             public_type: None,
                         },
                     );
-                    local_imp_slots.push((rdata, slot_off, target_def));
+                    local_imp_slots.push((rdata, slot_off, target));
                 }
                 add_alias_definitions(&mut provided, &definitions, &defaults);
             }
@@ -807,7 +824,7 @@ fn link_request(
         Some(entry_ref(&link, &definitions, &provided, &entry_name))
     };
 
-    let guard_cf = args.guard == Some(true);
+    let guard_cf = args.guard.cf_enabled();
     let mut timer = timers.start("guard_tables");
     let guard_tables = build_guard_tables(
         &mut link,
@@ -815,9 +832,7 @@ fn link_request(
         &mut provided,
         entry,
         &export_specs,
-        guard_cf,
-        args.guard_longjmp,
-        args.guard_ehcont,
+        args.guard,
         delay_placed.as_ref(),
     );
     timer.stop();
@@ -901,8 +916,8 @@ fn link_request(
                 ));
             }
         }
-        for &(gi, slot_off, target_def) in &local_imp_slots {
-            if target_def.section != relocate::CONSTANT {
+        for &(gi, slot_off, target) in &local_imp_slots {
+            if !matches!(target, LocalImpTarget::Constant(_)) {
                 moved.push((sections[gi].rva + slot_off, relocate::IMAGE_REL_BASED_DIR64));
             }
         }
@@ -1048,13 +1063,13 @@ fn link_request(
         if let Some(plan) = &delay_placed {
             patch_delay_imports(image, &sections, plan, delay_helper, options.image_base)?;
         }
-        for &(gi, slot_off, target_def) in &local_imp_slots {
-            let va = if target_def.section == relocate::CONSTANT {
-                u64::from(target_def.offset)
-            } else if target_def.section == relocate::ABSOLUTE {
-                options.image_base + u64::from(target_def.offset)
-            } else {
-                options.image_base + u64::from(sections[target_def.section].rva + target_def.offset)
+        for &(gi, slot_off, target) in &local_imp_slots {
+            let va = match target {
+                LocalImpTarget::Constant(value) => u64::from(value),
+                LocalImpTarget::Absolute(rva) => options.image_base + u64::from(rva),
+                LocalImpTarget::Section { gi, offset } => {
+                    options.image_base + u64::from(sections[gi].rva + offset)
+                }
             };
             let at = slot_off as usize;
             section_bytes_mut(image, &sections[gi])[at..at + 8].copy_from_slice(&va.to_le_bytes());

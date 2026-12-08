@@ -351,7 +351,7 @@ impl CachedPeLayout {
         for &(oi, object) in changed {
             if self.icf_involved[oi]
                 || self.protected_inputs.contains(&oi)
-                || (args.guard == Some(true)
+                || (args.guard.cf_enabled()
                     && object.object.symbols.iter().any(|sym| {
                         reader::is_defined(sym)
                             && matches!(sym.name, b"_load_config_used" | b"__load_config_used")

@@ -441,14 +441,14 @@ const GHASH_SHARD_SHIFT: u32 = 26;
 const GHASH_LOCAL_MASK: u32 = (1 << GHASH_SHARD_SHIFT) - 1;
 
 #[derive(Clone, Copy)]
-struct GhashItem {
+struct GhashItem<K> {
     oi_ipi: u32,
     pos: u32,
-    ghash: u64,
+    hash: K,
 }
-const _: () = assert!(std::mem::size_of::<GhashItem>() == 16);
+const _: () = assert!(std::mem::size_of::<GhashItem<u64>>() == 16);
 
-type GhashBuckets = [Vec<GhashItem>; GHASH_SHARDS];
+type GhashBuckets<K> = [Vec<GhashItem<K>>; GHASH_SHARDS];
 type TypeShards = Vec<Vec<(u32, u32)>>;
 type TypeShardsIndex = Vec<Vec<u32>>;
 type UniqueType = (u32, u32, usize);
@@ -461,15 +461,6 @@ fn remember_function_type(ft: &mut FastMap<u32, u32>, kind: u16, pos: usize, rec
         ft.insert(0x1000 + pos as u32, u32::from_le_bytes(ty.try_into().unwrap()));
     }
 }
-
-#[derive(Clone, Copy)]
-struct GhashItem128 {
-    oi_ipi: u32,
-    pos: u32,
-    hash: u128,
-}
-
-type GhashBuckets128 = [Vec<GhashItem128>; GHASH_SHARDS];
 
 /// Computes deterministic graph-aware 128-bit structural hashes for every kept
 /// type record of an object that lacks `.debug$H`, substituting each referenced
@@ -485,7 +476,7 @@ fn compute_object_type_hashes(oi: usize, records: &[&[u8]], keep: &[bool]) -> Ve
         if !keep.get(pos).copied().unwrap_or(false) || state[pos] == 2 {
             continue;
         }
-        if let Some(h) = hash_type_record_if_ready(records[pos], &hashes, &state, &mut buf) {
+        if let Some(h) = hash_type_record(records[pos], &hashes, &state, &mut buf, None) {
             hashes[pos] = h;
             state[pos] = 2;
             continue;
@@ -498,8 +489,14 @@ fn compute_object_type_hashes(oi: usize, records: &[&[u8]], keep: &[bool]) -> Ve
                 continue;
             }
             if expanded {
-                hashes[cur] =
-                    hash_type_record_force(oi, records[cur], cur, &hashes, &state, &mut buf);
+                hashes[cur] = hash_type_record(
+                    records[cur],
+                    &hashes,
+                    &state,
+                    &mut buf,
+                    Some((oi as u32, cur as u32)),
+                )
+                .expect("unresolved references are hashed using their local indices");
                 state[cur] = 2;
                 continue;
             }
@@ -527,11 +524,12 @@ fn compute_object_type_hashes(oi: usize, records: &[&[u8]], keep: &[bool]) -> Ve
 }
 
 #[inline]
-fn hash_type_record_if_ready(
+fn hash_type_record(
     record: &[u8],
     hashes: &[u128],
     state: &[u8],
     buf: &mut Vec<u8>,
+    unresolved: Option<(u32, u32)>,
 ) -> Option<u128> {
     buf.clear();
     let mut cursor = 0usize;
@@ -549,12 +547,21 @@ fn hash_type_record_if_ready(
         if target >= hashes.len() {
             return;
         }
-        if state[target] != 2 {
+        let ready = state[target] == 2;
+        if !ready && unresolved.is_none() {
             missing = true;
             return;
         }
         buf.extend_from_slice(&record[cursor..at]);
-        buf.extend_from_slice(&hashes[target].to_le_bytes());
+        if ready {
+            buf.extend_from_slice(&hashes[target].to_le_bytes());
+        } else if let Some((oi, cur)) = unresolved {
+            // Keep cyclic or unresolved edges distinct across objects.
+            buf.extend_from_slice(&[0xff, 0xfe, 0xfd, 0xfc]);
+            buf.extend_from_slice(&oi.to_le_bytes());
+            buf.extend_from_slice(&cur.to_le_bytes());
+            buf.extend_from_slice(&cited.to_le_bytes());
+        }
         cursor = at + 4;
     });
     if missing {
@@ -567,51 +574,8 @@ fn hash_type_record_if_ready(
     Some(xxh3::xxh3_128(buf))
 }
 
-fn hash_type_record_force(
-    oi: usize,
-    record: &[u8],
-    cur: usize,
-    hashes: &[u128],
-    state: &[u8],
-    buf: &mut Vec<u8>,
-) -> u128 {
-    buf.clear();
-    let mut cursor = 0usize;
-    visit_type_refs(record, |at, _want_ipi| {
-        if at + 4 > record.len() || at < cursor {
-            return;
-        }
-        let cited =
-            u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]]);
-        if cited < 0x1000 {
-            return;
-        }
-        let target = cited as usize - 0x1000;
-        if target >= hashes.len() {
-            return;
-        }
-        buf.extend_from_slice(&record[cursor..at]);
-        if state[target] == 2 {
-            buf.extend_from_slice(&hashes[target].to_le_bytes());
-        } else {
-            // Cyclic or unresolved edge: mix object identity and local indices
-            // so cyclic graphs never merge across distinct objects.
-            buf.extend_from_slice(&[0xff, 0xfe, 0xfd, 0xfc]);
-            buf.extend_from_slice(&(oi as u32).to_le_bytes());
-            buf.extend_from_slice(&(cur as u32).to_le_bytes());
-            buf.extend_from_slice(&cited.to_le_bytes());
-        }
-        cursor = at + 4;
-    });
-    if cursor == 0 {
-        return xxh3::xxh3_128(record);
-    }
-    buf.extend_from_slice(&record[cursor..]);
-    xxh3::xxh3_128(buf)
-}
-
-fn dedup_type_shards_128(
-    chunks: &[GhashBuckets128],
+fn dedup_type_shards<K: Copy + Eq + std::hash::Hash + Sync, const ESTIMATE_DIVISOR: usize>(
+    chunks: &[GhashBuckets<K>],
     maps: &mut [Vec<(bool, u32)>],
     parallel: bool,
 ) -> (TypeShards, TypeShards) {
@@ -621,10 +585,10 @@ fn dedup_type_shards_128(
         if total == 0 {
             return (Vec::new(), Vec::new());
         }
-        let est = (total / 4).max(64);
-        let mut seen_tpi: IdentityMap<u128, u32> =
+        let est = (total / ESTIMATE_DIVISOR).max(64);
+        let mut seen_tpi =
             IdentityMap::with_capacity_and_hasher(est, IdentityBuildHasher::default());
-        let mut seen_ipi: IdentityMap<u128, u32> =
+        let mut seen_ipi =
             IdentityMap::with_capacity_and_hasher(est / 4, IdentityBuildHasher::default());
         let mut tpi = Vec::new();
         let mut ipi = Vec::new();
@@ -640,58 +604,6 @@ fn dedup_type_shards_128(
                     unique.push((oi, item.pos));
                     id as u32
                 });
-                let tagged = ((s as u32) << GHASH_SHARD_SHIFT) | local_id;
-                // SAFETY: Each kept (oi, pos) occurs in exactly one bucket.
-                unsafe {
-                    (map_ptrs[oi as usize] as *mut (bool, u32))
-                        .add(item.pos as usize)
-                        .write((is_ipi, tagged));
-                }
-            }
-        }
-        (tpi, ipi)
-    };
-    if parallel {
-        let out = crate::parallel::par_inputs(GHASH_SHARDS, shard);
-        out.into_iter().unzip()
-    } else {
-        (0..GHASH_SHARDS).map(shard).unzip()
-    }
-}
-
-fn dedup_type_shards<K: Eq + std::hash::Hash>(
-    chunks: &[GhashBuckets],
-    maps: &mut [Vec<(bool, u32)>],
-    parallel: bool,
-    key: impl Fn(u64, usize, usize) -> K + Sync,
-) -> (TypeShards, TypeShards) {
-    let map_ptrs: Vec<usize> = maps.iter_mut().map(|row| row.as_mut_ptr() as usize).collect();
-    let shard = |s: usize| {
-        let total: usize = chunks.iter().map(|c| c[s].len()).sum();
-        if total == 0 {
-            return (Vec::new(), Vec::new());
-        }
-        let est = (total / 8).max(64);
-        let mut seen_tpi =
-            IdentityMap::with_capacity_and_hasher(est, IdentityBuildHasher::default());
-        let mut seen_ipi =
-            IdentityMap::with_capacity_and_hasher(est / 4, IdentityBuildHasher::default());
-        let mut tpi = Vec::new();
-        let mut ipi = Vec::new();
-        for chunk in chunks {
-            for &item in &chunk[s] {
-                let is_ipi = item.oi_ipi >> 31 != 0;
-                let oi = item.oi_ipi & 0x7fff_ffff;
-                let (seen, unique) =
-                    if is_ipi { (&mut seen_ipi, &mut ipi) } else { (&mut seen_tpi, &mut tpi) };
-                let local_id = *seen
-                    .entry(key(item.ghash, oi as usize, item.pos as usize))
-                    .or_insert_with(|| {
-                        let id = unique.len();
-                        assert!(id < (1 << GHASH_SHARD_SHIFT));
-                        unique.push((oi, item.pos));
-                        id as u32
-                    });
                 let tagged = ((s as u32) << GHASH_SHARD_SHIFT) | local_id;
                 // SAFETY: Each kept (oi, pos) occurs in exactly one bucket.
                 unsafe {
@@ -815,21 +727,7 @@ fn merge_type_shards(
         }
     };
     if partitions > 1 {
-        let jobs_cell: Vec<std::cell::UnsafeCell<Option<WriteChunk<'_>>>> =
-            jobs.into_iter().map(|j| std::cell::UnsafeCell::new(Some(j))).collect();
-        let jobs_ptr = jobs_cell.as_ptr() as usize;
-        crate::parallel::parallel_for_range(partitions, 1, |lo, hi| {
-            for i in lo..hi {
-                // SAFETY: Each index `i` is claimed by exactly one worker.
-                let job = unsafe {
-                    (*(*(jobs_ptr as *const std::cell::UnsafeCell<Option<WriteChunk<'_>>>).add(i))
-                        .get())
-                    .take()
-                    .unwrap()
-                };
-                write_chunk(job);
-            }
-        });
+        crate::parallel::take_jobs_and_run(jobs, 1, write_chunk);
     } else {
         jobs.into_iter().for_each(write_chunk);
     }
@@ -913,23 +811,10 @@ fn materialize_stream(
         framed
     };
     let framed = if jobs.len() > 1 {
-        let job_count = jobs.len();
-        let jobs_cell: Vec<std::cell::UnsafeCell<Option<CopyChunk<'_>>>> =
-            jobs.into_iter().map(|j| std::cell::UnsafeCell::new(Some(j))).collect();
-        let jobs_ptr = jobs_cell.as_ptr() as usize;
         let all_framed = std::sync::atomic::AtomicBool::new(true);
-        crate::parallel::parallel_for_range(job_count, 1, |lo, hi| {
-            for i in lo..hi {
-                // SAFETY: Each index `i` is claimed by exactly one worker.
-                let job = unsafe {
-                    (*(*(jobs_ptr as *const std::cell::UnsafeCell<Option<CopyChunk<'_>>>).add(i))
-                        .get())
-                    .take()
-                    .unwrap()
-                };
-                if !copy(job) {
-                    all_framed.store(false, std::sync::atomic::Ordering::Relaxed);
-                }
+        crate::parallel::take_jobs_and_run(jobs, 1, |job| {
+            if !copy(job) {
+                all_framed.store(false, std::sync::atomic::Ordering::Relaxed);
             }
         });
         all_framed.load(std::sync::atomic::Ordering::Relaxed)
@@ -1008,7 +893,7 @@ fn merge_types_ghash_with_workers(
         let bucket_ghash_chunk = |c: usize| {
             let lo = c * chunk_size;
             let hi = (lo + chunk_size).min(num_inputs);
-            let mut ghash: GhashBuckets = std::array::from_fn(|_| Vec::new());
+            let mut ghash: GhashBuckets<u64> = std::array::from_fn(|_| Vec::new());
             for oi in lo..hi {
                 let Some(bytes) = hashes_for(oi) else { continue };
                 // SAFETY: Each chunk `c` owns disjoint `lo..hi` in `function_types`.
@@ -1022,24 +907,19 @@ fn merge_types_ghash_with_workers(
                     remember_function_type(ft, kind, pos, record);
                     let g = u64::from_le_bytes(hashes[pos]);
                     let oi_ipi = oi as u32 | (u32::from(is_id_type(kind)) << 31);
-                    ghash[(g >> 58) as usize].push(GhashItem {
-                        oi_ipi,
-                        pos: pos as u32,
-                        ghash: g,
-                    });
+                    ghash[(g >> 58) as usize].push(GhashItem { oi_ipi, pos: pos as u32, hash: g });
                 }
             }
             ghash
         };
-        let ghash: Vec<GhashBuckets> = if workers > 1 && chunks > 1 {
+        let ghash: Vec<_> = if workers > 1 && chunks > 1 {
             crate::parallel::par_inputs(chunks, bucket_ghash_chunk)
         } else {
             (0..chunks).map(bucket_ghash_chunk).collect()
         };
         let parallel_ghash =
             workers > 1 && ghash.iter().flat_map(|c| c.iter()).map(Vec::len).sum::<usize>() >= 1024;
-        let (shard_tpi, shard_ipi) =
-            dedup_type_shards(&ghash, &mut maps, parallel_ghash, |hash, _, _| hash);
+        let (shard_tpi, shard_ipi) = dedup_type_shards::<u64, 8>(&ghash, &mut maps, parallel_ghash);
         drop(ghash);
 
         let (u_tpi, tpi_to_global, t_bytes) = merge_type_shards(&shard_tpi, records, workers);
@@ -1099,27 +979,12 @@ fn merge_types_ghash_with_workers(
             order.sort_unstable_by(|&a, &b| {
                 records[fallback_inputs[b]].len().cmp(&records[fallback_inputs[a]].len())
             });
-            let mut out: Vec<std::mem::MaybeUninit<Vec<u128>>> = Vec::with_capacity(fb_count);
-            // SAFETY: `MaybeUninit<Vec<u128>>` needs no initialization.
-            unsafe {
-                out.set_len(fb_count);
-            }
-            let out_ptr = out.as_mut_ptr() as usize;
-            crate::parallel::parallel_for_range(fb_count, 1, |lo, hi| {
-                for &idx in &order[lo..hi] {
-                    let oi = fallback_inputs[idx];
-                    let val = compute_object_type_hashes(oi, &records[oi], kept(oi));
-                    // SAFETY: `order` is a permutation of `0..fb_count`, so `idx` is unique.
-                    unsafe {
-                        (*(out_ptr as *mut std::mem::MaybeUninit<Vec<u128>>).add(idx)).write(val);
-                    }
-                }
-            });
-            // SAFETY: Every slot `0..fb_count` was written exactly once.
-            unsafe {
-                let mut md = std::mem::ManuallyDrop::new(out);
-                Vec::from_raw_parts(md.as_mut_ptr().cast::<Vec<u128>>(), md.len(), md.capacity())
-            }
+            let compute_hashes = |idx: usize| {
+                let oi = fallback_inputs[idx];
+                compute_object_type_hashes(oi, &records[oi], kept(oi))
+            };
+            // SAFETY: `order` is a permutation of `0..fb_count`.
+            unsafe { crate::parallel::lpt_write(&order, 1, |&idx| idx, compute_hashes) }
         } else {
             fallback_inputs
                 .iter()
@@ -1130,7 +995,7 @@ fn merge_types_ghash_with_workers(
             let bucket_fb_chunk = |c: usize| {
                 let lo = c * fb_chunk_size;
                 let hi = (lo + fb_chunk_size).min(fb_count);
-                let mut buckets: GhashBuckets128 = std::array::from_fn(|_| Vec::new());
+                let mut buckets: GhashBuckets<u128> = std::array::from_fn(|_| Vec::new());
                 for idx in lo..hi {
                     let oi = fallback_inputs[idx];
                     // SAFETY: Each fallback `oi` is distinct across chunks.
@@ -1145,18 +1010,19 @@ fn merge_types_ghash_with_workers(
                         let hash = hashes[pos];
                         let oi_ipi = oi as u32 | (u32::from(is_id_type(kind)) << 31);
                         let shard = ((hash as u64) >> 58) as usize;
-                        buckets[shard].push(GhashItem128 { oi_ipi, pos: pos as u32, hash });
+                        buckets[shard].push(GhashItem { oi_ipi, pos: pos as u32, hash });
                     }
                 }
                 buckets
             };
-            let fb_bucketed: Vec<GhashBuckets128> = if fb_chunks > 1 {
+            let fb_bucketed: Vec<_> = if fb_chunks > 1 {
                 crate::parallel::par_inputs(fb_chunks, bucket_fb_chunk)
             } else {
                 vec![bucket_fb_chunk(0)]
             };
             drop(per_obj_hashes);
-            let (shard_tpi, shard_ipi) = dedup_type_shards_128(&fb_bucketed, &mut maps, true);
+            let (shard_tpi, shard_ipi) =
+                dedup_type_shards::<u128, 4>(&fb_bucketed, &mut maps, true);
             drop(fb_bucketed);
             let (tpi, tpi_to_global, tpi_size) = merge_type_shards(&shard_tpi, records, workers);
             let (ipi, ipi_to_global, ipi_size) = merge_type_shards(&shard_ipi, records, workers);
@@ -2527,22 +2393,7 @@ impl MsfLayout {
         }
         // Claim batches from low to high blocks using the already-warm COFF
         // thread pool so we never spawn a redundant 24-thread rayon pool.
-        let job_count = jobs.len();
-        let jobs_cell: Vec<std::cell::UnsafeCell<Option<MsfBatch<'_>>>> =
-            jobs.into_iter().map(|j| std::cell::UnsafeCell::new(Some(j))).collect();
-        let jobs_ptr = jobs_cell.as_ptr() as usize;
-        crate::parallel::parallel_for_range(job_count, 1, |lo, hi| {
-            for i in lo..hi {
-                // SAFETY: Each index `i` is claimed by exactly one worker.
-                let job = unsafe {
-                    (*(*(jobs_ptr as *const std::cell::UnsafeCell<Option<MsfBatch<'_>>>).add(i))
-                        .get())
-                    .take()
-                    .unwrap()
-                };
-                write_job(job);
-            }
-        });
+        crate::parallel::take_jobs_and_run(jobs, 1, write_job);
     }
 }
 

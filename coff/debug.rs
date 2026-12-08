@@ -1032,25 +1032,7 @@ pub(crate) fn pdb_modules<'a>(
         })
         .collect();
     order.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    let mut out: Vec<std::mem::MaybeUninit<pdb::Module<'a>>> = Vec::with_capacity(n);
-    // SAFETY: `MaybeUninit<pdb::Module>` needs no initialization.
-    unsafe {
-        out.set_len(n);
-    }
-    let out_ptr = out.as_mut_ptr() as usize;
     let chunk = (n / 128).clamp(1, 8);
-    crate::parallel::parallel_for_range(n, chunk, |lo, hi| {
-        for &(_, oi) in &order[lo..hi] {
-            let val = build_module(oi);
-            // SAFETY: `order` is a permutation of `0..n`, so `oi` is unique.
-            unsafe {
-                (*(out_ptr as *mut std::mem::MaybeUninit<pdb::Module<'a>>).add(oi)).write(val);
-            }
-        }
-    });
-    // SAFETY: Every slot `0..n` was written exactly once.
-    unsafe {
-        let mut md = std::mem::ManuallyDrop::new(out);
-        Vec::from_raw_parts(md.as_mut_ptr().cast::<pdb::Module<'a>>(), md.len(), md.capacity())
-    }
+    // SAFETY: The object indices in `order` permute `0..n`.
+    unsafe { crate::parallel::lpt_write(&order, chunk, |&(_, oi)| oi, build_module) }
 }

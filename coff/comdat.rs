@@ -17,6 +17,8 @@
 use crate::coff::*;
 use crate::reader;
 
+pub(crate) const MAX_ASSOC_DEPTH: u8 = 8;
+
 /// How a section takes part in a COMDAT group.
 #[derive(Clone, Debug)]
 pub struct Comdat<'a> {
@@ -36,6 +38,17 @@ pub struct Comdat<'a> {
     pub value: u32,
 }
 
+/// Follows associative parents up to the same depth used to index the groups.
+pub(crate) fn head_of(comdats: &[Option<Comdat<'_>>], mut si: usize) -> usize {
+    for _ in 0..MAX_ASSOC_DEPTH {
+        let Some(parent) = comdats.get(si).and_then(Option::as_ref).and_then(|g| g.parent) else {
+            break;
+        };
+        si = parent;
+    }
+    si
+}
+
 /// The group a section belongs to, or None when it is an ordinary section.
 ///
 /// The depth limit stops an object that points an associative section at
@@ -52,18 +65,10 @@ pub fn of<'a>(object: &reader::Object<'a>, section: usize, depth: u8) -> Option<
             && s.record.section_number.get() as usize == section + 1
             && s.aux.len() >= 16
     })?;
-    let selection = u16::from(def.aux[14]);
+    let (selection, linked) = object.comdat_aux_fields(def.aux);
     if selection == 0 {
         return None;
     }
-    let linked_lo = u16::from_le_bytes([def.aux[12], def.aux[13]]);
-    let linked_hi = if object.is_bigobj && def.aux.len() >= 18 {
-        u16::from_le_bytes([def.aux[16], def.aux[17]])
-    } else {
-        0
-    };
-    let linked = ((u32::from(linked_hi) << 16) | u32::from(linked_lo)) as usize;
-
     if selection == u16::from(IMAGE_COMDAT_SELECT_ASSOCIATIVE) {
         let parent = parent(linked, section)?;
         if depth == 0 {
@@ -153,16 +158,7 @@ pub fn all<'a>(object: &reader::Object<'a>, depth: u8) -> Vec<Option<Comdat<'a>>
             }
         }
         if symbol.record.storage_class == IMAGE_SYM_CLASS_STATIC && symbol.aux.len() >= 16 {
-            let linked_lo = u16::from_le_bytes([symbol.aux[12], symbol.aux[13]]);
-            let linked_hi = if object.is_bigobj && symbol.aux.len() >= 18 {
-                u16::from_le_bytes([symbol.aux[16], symbol.aux[17]])
-            } else {
-                0
-            };
-            defs[si].get_or_insert((
-                u16::from(symbol.aux[14]),
-                ((u32::from(linked_hi) << 16) | u32::from(linked_lo)) as usize,
-            ));
+            defs[si].get_or_insert_with(|| object.comdat_aux_fields(symbol.aux));
         }
         if symbol.aux.is_empty() && symbol.name != sec.name {
             match symbol.record.storage_class {
@@ -600,7 +596,7 @@ mod tests {
         bytes[aux_off + 16..aux_off + 18].copy_from_slice(&0x1234u16.to_le_bytes());
 
         let obj = reader::parse("pad2.obj", &bytes).unwrap();
-        assert!(!obj.is_bigobj);
+        assert!(!obj.is_bigobj());
         let groups = all(&obj, 8);
         let tail = groups[1].as_ref().expect("associative section must still link to head 0");
         assert_eq!(tail.parent, Some(0));
@@ -665,7 +661,7 @@ mod tests {
         buf.extend_from_slice(&4u32.to_le_bytes());
 
         let obj = reader::parse("bigassoc.obj", &buf).unwrap();
-        assert!(obj.is_bigobj);
+        assert!(obj.is_bigobj());
         let groups = all(&obj, 8);
         let head = groups[65_535].as_ref().expect("head COMDAT at section 65536");
         assert_eq!(head.key, b"bigkey");

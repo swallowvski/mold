@@ -176,7 +176,7 @@ pub(crate) fn select_cached_members<'a>(
         defaults,
         entry,
         &args.delay_loads,
-        args.guard == Some(true),
+        args.guard.cf_enabled(),
         timers,
         trace.as_mut(),
     );

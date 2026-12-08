@@ -12,7 +12,7 @@ use crate::directives::DefaultLibraries;
 use crate::hash::{IdentityMap, PreHashed, SHARDS, fast_hash_bytes, shard_of};
 use crate::layout::name_base;
 use crate::parallel::{parallel_bucket_shards, parallel_map};
-use crate::{reader, relocate, writer};
+use crate::{comdat, reader, relocate, writer};
 
 pub(crate) type SymId = u32;
 pub(crate) const NO_SYM: SymId = u32::MAX;
@@ -72,6 +72,28 @@ impl<'a> Definitions<'a> {
     }
 }
 
+fn find_placed_member(
+    link: &Link<'_>,
+    object: usize,
+    name: &[u8],
+    is_member: impl Fn(usize) -> bool,
+) -> Option<(usize, usize)> {
+    let sections = &link.inputs[object].object.sections;
+    let placed = &link.placed[object];
+    let mut members = placed.iter().enumerate().filter_map(|(si, &at)| {
+        let at = at?;
+        is_member(si).then(|| (sections[si].name, at))
+    });
+    members
+        .clone()
+        .find(|&(other, _)| other == name)
+        .or_else(|| {
+            let base = name_base(name);
+            members.find(|&(other, _)| name_base(other) == base)
+        })
+        .map(|(_, at)| at)
+}
+
 /// Where a symbol referenced by a relocation lives: in its own object, or
 /// in whichever object defines the name.
 pub(crate) fn definition_of_result<'a>(
@@ -114,17 +136,7 @@ pub(crate) fn definition_of_result<'a>(
                     ));
                 };
                 let group = link.comdats[object].get(si).and_then(Option::as_ref);
-                let mut head_si = si;
-                for _ in 0..8 {
-                    let Some(parent) = link.comdats[object]
-                        .get(head_si)
-                        .and_then(Option::as_ref)
-                        .and_then(|g| g.parent)
-                    else {
-                        break;
-                    };
-                    head_si = parent;
-                }
+                let head_si = comdat::head_of(&link.comdats[object], si);
                 // `/OPT:ICF` may have folded this copy onto an identical one
                 // that came first: the survivor's matching section, by the
                 // name the group gives it, answers at the same distance into
@@ -135,36 +147,19 @@ pub(crate) fn definition_of_result<'a>(
                             .filter(|g| g.is_external)
                             .and_then(|g| link.folded.get(g.key).copied())
                     });
-                if let Some((soi, ssi)) = folded_survivor {
-                    let loser_name = loser_sec.name;
-                    let loser_base = name_base(loser_name);
-                    let matches_member = |s: usize| {
-                        link.placed[soi][s].is_some()
-                            && (s == ssi
-                                || link.comdats[soi]
-                                    .get(s)
-                                    .and_then(Option::as_ref)
-                                    .is_some_and(|g| g.parent == Some(ssi)))
-                    };
-                    let matched = (0..link.placed[soi].len())
-                        .find(|&s| {
-                            matches_member(s) && link.inputs[soi].object.sections[s].name == loser_name
-                        })
-                        .or_else(|| {
-                            (0..link.placed[soi].len()).find(|&s| {
-                                matches_member(s)
-                                    && name_base(link.inputs[soi].object.sections[s].name)
-                                        == loser_base
-                            })
-                        });
-                    if let Some(s) = matched
-                        && let Some((gi, offset)) = link.placed[soi][s]
-                    {
-                        return Ok(Some(relocate::Target {
-                            section: gi,
-                            offset: offset as u32 + sym.record.value.get(),
-                        }));
-                    }
+                if let Some((soi, ssi)) = folded_survivor
+                    && let Some((gi, offset)) = find_placed_member(link, soi, loser_sec.name, |s| {
+                        s == ssi
+                            || link.comdats[soi]
+                                .get(s)
+                                .and_then(Option::as_ref)
+                                .is_some_and(|g| g.parent == Some(ssi))
+                    })
+                {
+                    return Ok(Some(relocate::Target {
+                        section: gi,
+                        offset: offset as u32 + sym.record.value.get(),
+                    }));
                 }
                 if sym.record.storage_class == IMAGE_SYM_CLASS_EXTERNAL
                     && let Some(d) = definitions.get(sym.name).or_else(|| provided.get(sym.name))
@@ -200,29 +195,18 @@ pub(crate) fn definition_of_result<'a>(
                                 offset: base + sym.record.value.get(),
                             }));
                         }
-                    } else if d.file < link.placed.len() {
-                        let soi = d.file;
-                        let loser_name = loser_sec.name;
-                        let loser_base = name_base(loser_name);
-                        let find_assoc = |exact: bool| {
-                            (0..link.placed[soi].len()).find_map(|s| {
-                                let placed = link.placed[soi][s]?;
-                                let g = link.comdats[soi].get(s)?.as_ref()?;
-                                let name_ok = if exact {
-                                    link.inputs[soi].object.sections[s].name == loser_name
-                                } else {
-                                    name_base(link.inputs[soi].object.sections[s].name) == loser_base
-                                };
-                                (g.is_external && g.key == group.key && g.parent.is_some() && name_ok)
-                                    .then_some(placed)
+                    } else if d.file < link.placed.len()
+                        && let Some((gi, offset)) =
+                            find_placed_member(link, d.file, loser_sec.name, |s| {
+                                link.comdats[d.file].get(s).and_then(Option::as_ref).is_some_and(
+                                    |g| g.is_external && g.key == group.key && g.parent.is_some(),
+                                )
                             })
-                        };
-                        if let Some((gi, offset)) = find_assoc(true).or_else(|| find_assoc(false)) {
-                            return Ok(Some(relocate::Target {
-                                section: gi,
-                                offset: offset as u32 + sym.record.value.get(),
-                            }));
-                        }
+                    {
+                        return Ok(Some(relocate::Target {
+                            section: gi,
+                            offset: offset as u32 + sym.record.value.get(),
+                        }));
                     }
                 }
                 // Say which group swallowed the section, so a wrong group

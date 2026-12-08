@@ -147,12 +147,39 @@ pub(crate) struct ThreadPool {
 
 struct PoolState {
     epoch: u64,
-    remaining_to_wake: usize,
     spawned: usize,
-    run_fn: Option<fn(*const (), usize, usize)>,
+    phase: PoolPhase,
+}
+
+enum PoolPhase {
+    Idle,
+    Running { job: PoolJob, remaining_to_wake: usize },
+}
+
+#[derive(Clone, Copy)]
+struct PoolJob {
+    run_fn: fn(*const (), usize, usize),
     ctx: usize,
     total: usize,
     chunk: usize,
+}
+
+struct RunningJob<'a>(&'a ThreadPool);
+
+impl Drop for RunningJob<'_> {
+    fn drop(&mut self) {
+        let pool = self.0;
+        // Workers must finish borrowing the caller's closure before it can be dropped.
+        if pool.active_workers.load(Ordering::Acquire) != 0 {
+            let mut done = pool.done_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while pool.active_workers.load(Ordering::Acquire) != 0 {
+                done =
+                    pool.wake_caller.wait(done).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        pool.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).phase =
+            PoolPhase::Idle;
+    }
 }
 
 thread_local! {
@@ -178,12 +205,19 @@ fn try_spawn_pool_worker(pool: &'static ThreadPool, initial_seen_epoch: u64) -> 
             loop {
                 let (run_fn, ctx, total, chunk) = {
                     let mut st = pool.state.lock().unwrap();
-                    while st.epoch == seen_epoch || st.remaining_to_wake == 0 {
+                    loop {
+                        let epoch = st.epoch;
+                        if epoch != seen_epoch
+                            && let PoolPhase::Running { job, remaining_to_wake } = &mut st.phase
+                            && *remaining_to_wake != 0
+                        {
+                            seen_epoch = epoch;
+                            *remaining_to_wake -= 1;
+                            let PoolJob { run_fn, ctx, total, chunk } = *job;
+                            break (run_fn, ctx, total, chunk);
+                        }
                         st = pool.wake_workers.wait(st).unwrap();
                     }
-                    seen_epoch = st.epoch;
-                    st.remaining_to_wake -= 1;
-                    (st.run_fn.unwrap(), st.ctx, st.total, st.chunk)
                 };
                 let result = std::panic::catch_unwind(|| {
                     loop {
@@ -221,12 +255,8 @@ pub(crate) fn global_pool() -> &'static ThreadPool {
             job: std::sync::Mutex::new(()),
             state: std::sync::Mutex::new(PoolState {
                 epoch: 0,
-                remaining_to_wake: 0,
                 spawned: 0,
-                run_fn: None,
-                ctx: 0,
-                total: 0,
-                chunk: 1,
+                phase: PoolPhase::Idle,
             }),
             done_lock: std::sync::Mutex::new(()),
             panic_lock: std::sync::Mutex::new(None),
@@ -262,7 +292,8 @@ pub(crate) fn parallel_for_range<F: Fn(usize, usize) + Sync>(total: usize, chunk
         f(start, end);
     }
     let job = pool.job.lock().unwrap();
-    let actual_workers = {
+    let mut running = None;
+    {
         let mut st = pool.state.lock().unwrap();
         let prev_epoch = st.epoch;
         let existing = st.spawned;
@@ -279,14 +310,19 @@ pub(crate) fn parallel_for_range<F: Fn(usize, usize) + Sync>(total: usize, chunk
         let wake_existing = need_workers.min(existing);
         let active = wake_existing + spawned_now;
         if active > 0 {
+            st.epoch = prev_epoch + 1;
             pool.next.store(0, Ordering::Relaxed);
             pool.active_workers.store(active, Ordering::Release);
-            st.run_fn = Some(trampoline::<F>);
-            st.ctx = (&f as *const F) as usize;
-            st.total = total;
-            st.chunk = chunk;
-            st.epoch = prev_epoch + 1;
-            st.remaining_to_wake = active;
+            st.phase = PoolPhase::Running {
+                job: PoolJob {
+                    run_fn: trampoline::<F>,
+                    ctx: (&f as *const F) as usize,
+                    total,
+                    chunk,
+                },
+                remaining_to_wake: active,
+            };
+            running = Some(RunningJob(pool));
             if wake_existing > 0 {
                 if wake_existing * 2 >= existing {
                     pool.wake_workers.notify_all();
@@ -297,13 +333,12 @@ pub(crate) fn parallel_for_range<F: Fn(usize, usize) + Sync>(total: usize, chunk
                 }
             }
         }
-        active
-    };
-    if actual_workers == 0 {
+    }
+    let Some(running) = running else {
         drop(job);
         f(0, total);
         return;
-    }
+    };
     // Treat recursive calls on the participating caller like calls on a worker.
     IN_POOL_WORKER.with(|flag| flag.set(true));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -320,24 +355,54 @@ pub(crate) fn parallel_for_range<F: Fn(usize, usize) + Sync>(total: usize, chunk
     if result.is_err() {
         pool.next.store(total, Ordering::Relaxed);
     }
-    if pool.active_workers.load(Ordering::Acquire) != 0 {
-        let mut done = pool.done_lock.lock().unwrap();
-        while pool.active_workers.load(Ordering::Acquire) != 0 {
-            done = pool.wake_caller.wait(done).unwrap();
-        }
-    }
+    drop(running);
     let worker_panic = pool.panic_lock.lock().unwrap().take();
-    let payload = worker_panic.or_else(|| result.err());
-    {
-        let mut st = pool.state.lock().unwrap();
-        st.run_fn = None;
-        st.ctx = 0;
-        st.remaining_to_wake = 0;
-    }
     drop(job);
-    if let Some(payload) = payload {
+    if let Some(payload) = worker_panic.or_else(|| result.err()) {
         std::panic::resume_unwind(payload);
     }
+}
+
+/// Runs each owned job once, dropping any jobs left unclaimed on unwind.
+pub(crate) fn take_jobs_and_run<J: Send>(jobs: Vec<J>, chunk: usize, f: impl Fn(J) + Sync) {
+    use std::cell::UnsafeCell;
+
+    let jobs: Vec<_> = jobs.into_iter().map(|job| UnsafeCell::new(Some(job))).collect();
+    let ptr = jobs.as_ptr() as usize;
+    parallel_for_range(jobs.len(), chunk, |lo, hi| {
+        let base = ptr as *const UnsafeCell<Option<J>>;
+        for i in lo..hi {
+            // SAFETY: Each index belongs to one range, and the pool joins all
+            // workers before the jobs can be dropped.
+            let job = unsafe { (*(*base.add(i)).get()).take().unwrap() };
+            f(job);
+        }
+    });
+}
+
+/// Processes a largest-first schedule and returns results in input order.
+///
+/// # Safety
+/// The indices produced by `index` over `order` must permute `0..order.len()`.
+pub(crate) unsafe fn lpt_write<T: Sync, R: Send>(
+    order: &[T],
+    chunk: usize,
+    index: impl Fn(&T) -> usize + Sync,
+    work: impl Fn(usize) -> R + Sync,
+) -> Vec<R> {
+    let mut out = Vec::<R>::with_capacity(order.len());
+    let ptr = out.as_mut_ptr() as usize;
+    parallel_for_range(order.len(), chunk, |lo, hi| {
+        for item in &order[lo..hi] {
+            let i = index(item);
+            let value = work(i);
+            // SAFETY: The permutation gives each slot to one worker.
+            unsafe { (ptr as *mut R).add(i).write(value) };
+        }
+    });
+    // SAFETY: The pool completed all ranges and the permutation covered every slot.
+    unsafe { out.set_len(order.len()) };
+    out
 }
 
 // Initialized slots must still be dropped if a daemon worker fails.
@@ -430,4 +495,23 @@ pub(crate) fn parallel_bucket_shards<B: Default + Send>(
         fill(lo, hi, &mut buckets);
         buckets
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_runs_another_job_after_a_panic() {
+        let result = std::panic::catch_unwind(|| {
+            parallel_for_range(16, 1, |lo, _| {
+                assert_ne!(lo, 0, "first chunk panics");
+            });
+        });
+        assert!(result.is_err());
+
+        let mut runs = [0; 16];
+        take_jobs_and_run(runs.iter_mut().collect(), 1, |run| *run += 1);
+        assert_eq!(runs, [1; 16]);
+    }
 }
