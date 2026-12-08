@@ -50,6 +50,9 @@ macro_rules! read_error {
 pub struct Object<'a> {
     pub machine: u16,
     pub characteristics: u16,
+    /// True when the object uses the COFF BigObj format (`ANON_OBJECT_HEADER_BIGOBJ`,
+    /// 20-byte symbol/aux records with 32-bit section numbers and `HighNumber`).
+    pub is_bigobj: bool,
     /// The section headers, in file order. A section's COFF number is its
     /// index plus one, since zero names the undefined pseudo-section that
     /// a symbol record uses for a symbol this file does not define.
@@ -126,6 +129,34 @@ impl<'a> Object<'a> {
         }
         out
     }
+
+    /// Weak externals whose auxiliary record names a valid alternate symbol and
+    /// carries `SEARCH_NOLIBRARY` (1) or `SEARCH_ALIAS` (3), which suppress
+    /// archive lookup for the weak symbol itself once this object is in the link.
+    pub fn weak_nolib_externals(&self) -> Vec<&'a [u8]> {
+        let mut out = Vec::new();
+        for sym in &self.symbols {
+            if sym.record.storage_class != IMAGE_SYM_CLASS_WEAK_EXTERNAL || sym.name.is_empty() {
+                continue;
+            }
+            let Some(aux) = sym.aux.get(0..8) else { continue };
+            let search = u32::from_le_bytes([aux[4], aux[5], aux[6], aux[7]]) & 0xf;
+            if !matches!(
+                search,
+                IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY | IMAGE_WEAK_EXTERN_SEARCH_ALIAS
+            ) {
+                continue;
+            }
+            let index = u32::from_le_bytes([aux[0], aux[1], aux[2], aux[3]]) as usize;
+            let Some(alternate) = self.symbol_at(index) else { continue };
+            if alternate.record.section_number.get() == IMAGE_SYM_DEBUG || alternate.name.is_empty()
+            {
+                continue;
+            }
+            out.push(sym.name);
+        }
+        out
+    }
 }
 
 /// One section of an object file, with its contents and relocations.
@@ -155,7 +186,7 @@ pub struct Symbol<'a> {
     /// The record's index in the symbol table, counting auxiliary records.
     pub index: usize,
     pub name: &'a [u8],
-    pub record: &'a SymbolRecord,
+    pub record: ParsedSymbolRecord,
     pub aux: &'a [u8],
 }
 
@@ -190,44 +221,85 @@ pub fn parse<'a>(name: &str, bytes: &'a [u8]) -> Result<Object<'a>, ReadError> {
         ));
     }
 
-    let file = record_from_bytes::<FileHeader>(bytes);
-    let machine = file.machine.get();
-    if machine != IMAGE_FILE_MACHINE_AMD64 && machine != IMAGE_FILE_MACHINE_UNKNOWN {
-        let known = machine_name(machine).unwrap_or("unknown");
-        return Err(read_error!(
-            name,
-            "unsupported machine {known} ({machine:#06x}): the COFF backend reads AMD64 objects"
-        ));
-    }
-    let characteristics = file.characteristics.get();
-    if characteristics & (IMAGE_FILE_BYTES_REVERSED_LO | IMAGE_FILE_BYTES_REVERSED_HI) != 0 {
-        return Err(read_error!(name, "byte-reversed COFF objects are not supported"));
-    }
-    // An image has an optional header and an object has its symbol table at
-    // the end of the file; that is how the two are told apart, since an
-    // object file starts with no magic number to recognize it by.
-    let optional_size = file.size_of_optional_header.get();
-    if optional_size != 0 {
-        return Err(read_error!(
-            name,
-            "not an object file: a COFF image, whose {optional_size}-byte optional header follows \
-             the file header"
-        ));
-    }
+    let (
+        is_big,
+        machine,
+        characteristics,
+        num_sections,
+        shdr_off,
+        sym_off,
+        num_syms,
+        sym_record_size,
+    ) = if is_bigobj(bytes) {
+        let file = record_from_bytes::<AnonObjectHeaderBigObj>(bytes);
+        let machine = file.machine.get();
+        if machine != IMAGE_FILE_MACHINE_AMD64 && machine != IMAGE_FILE_MACHINE_UNKNOWN {
+            let known = machine_name(machine).unwrap_or("unknown");
+            return Err(read_error!(
+                name,
+                "unsupported machine {known} ({machine:#06x}): the COFF backend reads AMD64 objects"
+            ));
+        }
+        (
+            true,
+            machine,
+            0u16,
+            file.number_of_sections.get() as usize,
+            size_of::<AnonObjectHeaderBigObj>(),
+            file.pointer_to_symbol_table.get() as usize,
+            file.number_of_symbols.get() as usize,
+            size_of::<SymbolRecordBigObj>(),
+        )
+    } else {
+        let file = record_from_bytes::<FileHeader>(bytes);
+        let machine = file.machine.get();
+        if machine != IMAGE_FILE_MACHINE_AMD64 && machine != IMAGE_FILE_MACHINE_UNKNOWN {
+            let known = machine_name(machine).unwrap_or("unknown");
+            return Err(read_error!(
+                name,
+                "unsupported machine {known} ({machine:#06x}): the COFF backend reads AMD64 objects"
+            ));
+        }
+        let characteristics = file.characteristics.get();
+        if characteristics & (IMAGE_FILE_BYTES_REVERSED_LO | IMAGE_FILE_BYTES_REVERSED_HI) != 0 {
+            return Err(read_error!(name, "byte-reversed COFF objects are not supported"));
+        }
+        // An image has an optional header and an object has its symbol table at
+        // the end of the file; that is how the two are told apart, since an
+        // object file starts with no magic number to recognize it by.
+        let optional_size = file.size_of_optional_header.get();
+        if optional_size != 0 {
+            return Err(read_error!(
+                name,
+                "not an object file: a COFF image, whose {optional_size}-byte optional header follows \
+                 the file header"
+            ));
+        }
+        (
+            false,
+            machine,
+            characteristics,
+            file.number_of_sections.get() as usize,
+            size_of::<FileHeader>(),
+            file.pointer_to_symbol_table.get() as usize,
+            file.number_of_symbols.get() as usize,
+            size_of::<SymbolRecord>(),
+        )
+    };
 
-    let num_sections = file.number_of_sections.get() as usize;
+    let shdrs_len = num_sections.checked_mul(size_of::<SectionHeader>()).ok_or_else(|| {
+        read_error!(name, "the section count {num_sections} is too large")
+    })?;
     let shdrs = records_from_bytes::<SectionHeader>(slice_at(
         name,
         bytes,
-        size_of::<FileHeader>(),
-        num_sections * size_of::<SectionHeader>(),
+        shdr_off,
+        shdrs_len,
         "the section header table",
     )?);
 
-    let sym_off = file.pointer_to_symbol_table.get() as usize;
-    let num_syms = file.number_of_symbols.get() as usize;
-    let sym_len = num_syms.checked_mul(size_of::<SymbolRecord>()).ok_or_else(|| {
-        read_error!(name, "the symbol count {} is too large", file.number_of_symbols.get())
+    let sym_len = num_syms.checked_mul(sym_record_size).ok_or_else(|| {
+        read_error!(name, "the symbol count {num_syms} is too large")
     })?;
 
     let (sym_bytes, string_table) = if sym_off == 0 && num_syms == 0 {
@@ -248,15 +320,28 @@ pub fn parse<'a>(name: &str, bytes: &'a [u8]) -> Result<Object<'a>, ReadError> {
         (sym_bytes, slice_at(name, bytes, table_off, table_len, "the string table")?)
     };
 
-    let records = records_from_bytes::<SymbolRecord>(sym_bytes);
-    let (symbols, sym_index_to_pos) = read_symbols(name, sym_bytes, records, string_table)?;
-    let sections = read_sections(name, bytes, shdrs, records.len(), string_table)?;
+    let (symbols, sym_index_to_pos) = if is_big {
+        let records = records_from_bytes::<SymbolRecordBigObj>(sym_bytes);
+        read_symbols_bigobj(name, sym_bytes, records, string_table)?
+    } else {
+        let records = records_from_bytes::<SymbolRecord>(sym_bytes);
+        read_symbols(name, sym_bytes, records, string_table)?
+    };
+    let sections = read_sections(name, bytes, shdrs, num_syms, string_table)?;
 
-    Ok(Object { machine, characteristics, sections, symbols, sym_index_to_pos, string_table })
+    Ok(Object {
+        machine,
+        characteristics,
+        is_bigobj: is_big,
+        sections,
+        symbols,
+        sym_index_to_pos,
+        string_table,
+    })
 }
 
-/// Walks the symbol records, taking each symbol's auxiliary records with it
-/// and resolving the names the string table holds.
+/// Walks standard 18-byte symbol records, taking each symbol's auxiliary
+/// records with it and resolving names from the string table when needed.
 fn read_symbols<'a>(
     name: &str,
     sym_bytes: &'a [u8],
@@ -274,19 +359,54 @@ fn read_symbols<'a>(
                 name,
                 "the symbol {} has {num_aux} auxiliary records, but only {} records are left in \
                  the symbol table",
-                display(symbol_name(name, record, string_table)?),
+                display(symbol_name_bytes(name, &record.name, string_table)?),
                 records.len() - i - 1
             ));
         }
-        // The aux follow the record, each one SymbolRecord bytes: view
-        // them as bytes, since which fields they hold depends on the kind.
         let aux = &sym_bytes
             [(i + 1) * size_of::<SymbolRecord>()..(i + 1 + num_aux) * size_of::<SymbolRecord>()];
         sym_index_to_pos.push(symbols.len() as u32);
         symbols.push(Symbol {
             index: i,
-            name: symbol_name(name, record, string_table)?,
-            record,
+            name: symbol_name_bytes(name, &record.name, string_table)?,
+            record: ParsedSymbolRecord::from(record),
+            aux,
+        });
+        i += num_aux + 1;
+        sym_index_to_pos.resize(i, u32::MAX);
+    }
+    Ok((symbols, sym_index_to_pos))
+}
+
+/// Walks 20-byte BigObj symbol records (`SymbolRecordBigObj`).
+fn read_symbols_bigobj<'a>(
+    name: &str,
+    sym_bytes: &'a [u8],
+    records: &'a [SymbolRecordBigObj],
+    string_table: &'a [u8],
+) -> Result<(Vec<Symbol<'a>>, Vec<u32>), ReadError> {
+    let mut symbols = Vec::with_capacity(records.len() * 3 / 4 + 8);
+    let mut sym_index_to_pos = Vec::with_capacity(records.len());
+    let mut i = 0;
+    while i < records.len() {
+        let record = &records[i];
+        let num_aux = record.number_of_aux_symbols as usize;
+        if i + num_aux >= records.len() {
+            return Err(read_error!(
+                name,
+                "the symbol {} has {num_aux} auxiliary records, but only {} records are left in \
+                 the symbol table",
+                display(symbol_name_bytes(name, &record.name, string_table)?),
+                records.len() - i - 1
+            ));
+        }
+        let aux = &sym_bytes[(i + 1) * size_of::<SymbolRecordBigObj>()
+            ..(i + 1 + num_aux) * size_of::<SymbolRecordBigObj>()];
+        sym_index_to_pos.push(symbols.len() as u32);
+        symbols.push(Symbol {
+            index: i,
+            name: symbol_name_bytes(name, &record.name, string_table)?,
+            record: ParsedSymbolRecord::from(record),
             aux,
         });
         i += num_aux + 1;
@@ -404,36 +524,62 @@ fn read_sections<'a>(
 }
 
 /// The name a section header carries, resolved through the string table
-/// when the eight bytes of the field only hold a `/` and an offset.
+/// when the eight bytes of the field only hold a `/` and an offset (decimal,
+/// or `//` followed by 6 base-64 digits for offsets >= 10,000,000 in BigObj).
 fn section_name<'a>(
     name: &str,
     record: &'a SectionHeader,
     string_table: &'a [u8],
 ) -> Result<&'a [u8], ReadError> {
     let field = padded_name(&record.name);
+    if let Some(b64) = field.strip_prefix(b"//") {
+        let offset = decode_base64_offset(b64).filter(|&off| off < string_table.len());
+        return match offset {
+            Some(off) => Ok(cstr_at(string_table, off)),
+            None => Err(read_error!(
+                name,
+                "a long name's base64 offset '{}' is not a position in the {}-byte string table",
+                display(b64),
+                string_table.len()
+            )),
+        };
+    }
     let Some(digits) = field.strip_prefix(b"/") else { return Ok(field) };
     long_name(name, digits, string_table)
+}
+
+fn decode_base64_offset(chars: &[u8]) -> Option<usize> {
+    if chars.is_empty() || chars.len() > 6 {
+        return None;
+    }
+    let mut val = 0u64;
+    for &c in chars {
+        let digit = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        val = (val << 6) | u64::from(digit);
+    }
+    usize::try_from(u32::try_from(val).ok()?).ok()
 }
 
 /// The name a symbol record carries: its eight bytes, or an offset into the
 /// string table when they are all zero and the value field holds the
 /// offset.
-fn symbol_name<'a>(
+fn symbol_name_bytes<'a>(
     name: &str,
-    record: &'a SymbolRecord,
+    raw_name: &'a [u8; 8],
     string_table: &'a [u8],
 ) -> Result<&'a [u8], ReadError> {
-    // A name longer than eight bytes is stored as four zero bytes and a
-    // four-byte offset into the string table, inside the name field itself.
-    // The record's Value field is a separate thing: reading the offset from
-    // there, or treating only an all-zero name field as long, gives a symbol
-    // an empty name -- and an empty name matches whatever asks for nothing.
-    if record.name[..4] != [0, 0, 0, 0] {
-        return Ok(padded_name(&record.name));
+    if raw_name[..4] != [0, 0, 0, 0] {
+        return Ok(padded_name(raw_name));
     }
     let offset =
-        u32::from_le_bytes([record.name[4], record.name[5], record.name[6], record.name[7]])
-            as usize;
+        u32::from_le_bytes([raw_name[4], raw_name[5], raw_name[6], raw_name[7]]) as usize;
     if offset < string_table.len() {
         Ok(cstr_at(string_table, offset))
     } else {
@@ -822,8 +968,14 @@ mod tests {
         // `int x;` in C, and the CRT's `__dyn_tls_init_callback`: no section, a
         // value that is the size, no type. It is not a name to be answered from
         // an archive, even though it carries no section.
-        let tentative =
-            symbol_record(b"tenta8", 8, IMAGE_SYM_UNDEFINED, 0, IMAGE_SYM_CLASS_EXTERNAL, 0);
+        let tentative = symbol_record(
+            b"tenta8",
+            8,
+            IMAGE_SYM_UNDEFINED as i16,
+            0,
+            IMAGE_SYM_CLASS_EXTERNAL,
+            0,
+        );
         let bytes = with_symbols(&[tentative]);
         let object = parse("common.obj", &bytes).expect("a common definition");
         assert_eq!(object.commons(), [(b"tenta8".as_slice(), 8u32)]);
@@ -833,8 +985,14 @@ mod tests {
 
     #[test]
     fn a_name_that_is_only_asked_for_is_not_a_common_definition() {
-        let missing =
-            symbol_record(b"missing", 0, IMAGE_SYM_UNDEFINED, 0, IMAGE_SYM_CLASS_EXTERNAL, 0);
+        let missing = symbol_record(
+            b"missing",
+            0,
+            IMAGE_SYM_UNDEFINED as i16,
+            0,
+            IMAGE_SYM_CLASS_EXTERNAL,
+            0,
+        );
         let bytes = with_symbols(&[missing]);
         let object = parse("undef.obj", &bytes).expect("an external with nothing behind it");
         assert!(object.commons().is_empty(), "{:?}", object.commons());
@@ -875,14 +1033,27 @@ mod tests {
     #[test]
     fn a_weak_external_with_nothing_behind_it_names_no_alternate() {
         // Clang's absolute zero default is a constant alternate.
-        let marker =
-            symbol_record(b"defult", 0, IMAGE_SYM_ABSOLUTE, 0, IMAGE_SYM_CLASS_EXTERNAL, 0);
+        let marker = symbol_record(
+            b"defult",
+            0,
+            IMAGE_SYM_ABSOLUTE as i16,
+            0,
+            IMAGE_SYM_CLASS_EXTERNAL,
+            0,
+        );
         let weak = symbol_record(b"wanted", 0, 0, 0x20, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1);
         let bytes = with_symbols(&[marker, weak, weak_aux(0)]);
         let object = parse("weak2.obj", &bytes).expect("a weak external with a marker");
         assert_eq!(object.weak_externals(), [(b"wanted".as_slice(), b"defult".as_slice())]);
 
-        let debug = symbol_record(b"debug", 0, IMAGE_SYM_DEBUG, 0, IMAGE_SYM_CLASS_EXTERNAL, 0);
+        let debug = symbol_record(
+            b"debug",
+            0,
+            IMAGE_SYM_DEBUG as i16,
+            0,
+            IMAGE_SYM_CLASS_EXTERNAL,
+            0,
+        );
         let weak = symbol_record(b"wanted", 0, 0, 0x20, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1);
         let bytes = with_symbols(&[debug, weak, weak_aux(0)]);
         let object = parse("weak-debug.obj", &bytes).expect("a weak external with a debug target");
@@ -1031,5 +1202,182 @@ mod tests {
         assert_eq!(obj.sections[0].relocations.len(), 2);
         assert_eq!(obj.sections[0].relocations[0].virtual_address.get(), 0);
         assert_eq!(obj.sections[0].relocations[1].virtual_address.get(), 4);
+    }
+
+    #[test]
+    fn bigobj_header_and_20byte_symbols_parse() {
+        // Synthesize a minimal COFF BigObj with 2 sections and a 20-byte
+        // SymbolRecordBigObj referencing section 2 plus an auxiliary record.
+        let mut buf = Vec::new();
+        let num_sections = 2u32;
+        let shdr_off = 56usize;
+        let data_off = shdr_off + num_sections as usize * 40;
+        let sym_off = data_off + 4;
+        let num_syms = 2u32;
+
+        // AnonObjectHeaderBigObj (56 B)
+        buf.extend_from_slice(&0u16.to_le_bytes()); // sig1
+        buf.extend_from_slice(&0xffffu16.to_le_bytes()); // sig2
+        buf.extend_from_slice(&2u16.to_le_bytes()); // version
+        buf.extend_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // time_date_stamp
+        buf.extend_from_slice(&BIGOBJ_MAGIC);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // size_of_data
+        buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+        buf.extend_from_slice(&0u32.to_le_bytes()); // metadata_size
+        buf.extend_from_slice(&0u32.to_le_bytes()); // metadata_offset
+        buf.extend_from_slice(&num_sections.to_le_bytes());
+        buf.extend_from_slice(&(sym_off as u32).to_le_bytes());
+        buf.extend_from_slice(&num_syms.to_le_bytes());
+        assert_eq!(buf.len(), 56);
+
+        // Two SectionHeaders (40 B each)
+        for idx in 0..2u32 {
+            let mut name = [0u8; 8];
+            name[..5].copy_from_slice(if idx == 0 { b".text" } else { b".data" });
+            buf.extend_from_slice(&name);
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&(if idx == 0 { 4u32 } else { 0u32 }).to_le_bytes());
+            buf.extend_from_slice(&(if idx == 0 { data_off as u32 } else { 0u32 }).to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            let chars = if idx == 0 {
+                IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE
+            } else {
+                IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+            };
+            buf.extend_from_slice(&chars.to_le_bytes());
+        }
+        buf.extend_from_slice(&[0xc3, 0x90, 0x90, 0x90]); // 4 B section data
+
+        // 1 symbol (20 B) + 1 aux (20 B)
+        let mut sname = [0u8; 8];
+        sname[..6].copy_from_slice(b"bigsym");
+        buf.extend_from_slice(&sname);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // value
+        buf.extend_from_slice(&2i32.to_le_bytes()); // section_number (i32)
+        buf.extend_from_slice(&0u16.to_le_bytes()); // symbol_type
+        buf.push(IMAGE_SYM_CLASS_EXTERNAL);
+        buf.push(1); // 1 aux record
+        buf.extend_from_slice(&[0u8; 20]); // 20-byte aux
+        buf.extend_from_slice(&4u32.to_le_bytes()); // empty string table
+
+        assert!(is_bigobj(&buf));
+        assert!(!crate::import::is_import_member(&buf));
+        let obj = parse("big.obj", &buf).expect("COFF BigObj must parse");
+        assert_eq!(obj.sections.len(), 2);
+        assert_eq!(obj.symbols.len(), 1);
+        assert_eq!(obj.symbols[0].name, b"bigsym");
+        assert_eq!(obj.symbols[0].record.section_number.get(), 2);
+        assert_eq!(obj.symbols[0].aux.len(), 20);
+        assert!(obj.is_bigobj);
+    }
+
+    #[test]
+    fn unsigned_16bit_section_numbers_above_32767_parse() {
+        let mut sym = SymbolRecord {
+            name: *b"sec\0\0\0\0\0",
+            value: U32::new(0),
+            section_number: I16::new(0),
+            symbol_type: U16::new(0),
+            storage_class: IMAGE_SYM_CLASS_EXTERNAL,
+            number_of_aux_symbols: 0,
+        };
+        for (raw, expected) in [
+            (0u16, 0i32),
+            (1u16, 1i32),
+            (0x8000u16, 32768i32),
+            (0xFEFFu16, 65279i32),
+            (0xFFFFu16, IMAGE_SYM_ABSOLUTE),
+            (0xFFFEu16, IMAGE_SYM_DEBUG),
+        ] {
+            sym.section_number = I16::new(raw as i16);
+            let parsed = ParsedSymbolRecord::from(&sym);
+            assert_eq!(parsed.section_number.get(), expected, "raw={raw:#x}");
+        }
+    }
+
+    #[test]
+    fn base64_long_section_name_decodes() {
+        // String table starts with 4-byte size, so offset 4 is `//AAAAAE` in
+        // COFF's base-64 long section name encoding (used when offset >= 10^7).
+        let long_name = b".text$base64_long_section_name\0";
+        let strtab_size = (4 + long_name.len()) as u32;
+        let mut buf = Vec::new();
+        let sym_off = 20 + 40;
+        buf.extend_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&(sym_off as u32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        // SectionHeader with `//AAAAAE` (base-64 offset 4)
+        buf.extend_from_slice(b"//AAAAAE");
+        buf.extend_from_slice(&[0u8; 32]);
+        buf.extend_from_slice(&strtab_size.to_le_bytes());
+        buf.extend_from_slice(long_name);
+
+        let obj = parse("b64.obj", &buf).expect("base-64 long section name must parse");
+        assert_eq!(obj.sections[0].name, b".text$base64_long_section_name");
+    }
+
+    #[test]
+    fn weak_nolib_externals_validates_search_type_and_target() {
+        let mut bytes = vec![0u8; 20];
+        bytes[0..2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        bytes[8..12].copy_from_slice(&20u32.to_le_bytes());
+
+        let mk_sym = |name: &[u8; 8], sec: i16, class: u8, aux_cnt: u8| {
+            let mut r = [0u8; 18];
+            r[0..8].copy_from_slice(name);
+            r[12..14].copy_from_slice(&sec.to_le_bytes());
+            r[16] = class;
+            r[17] = aux_cnt;
+            r
+        };
+        let mk_aux = |tag_index: u32, search_type: u32| {
+            let mut a = [0u8; 18];
+            a[0..4].copy_from_slice(&tag_index.to_le_bytes());
+            a[4..8].copy_from_slice(&search_type.to_le_bytes());
+            a
+        };
+
+        let records: Vec<[u8; 18]> = vec![
+            // index 0: valid external target
+            mk_sym(b"target\0\0", 0, IMAGE_SYM_CLASS_EXTERNAL, 0),
+            // index 1: debug target (invalid for weak external)
+            mk_sym(b"dbg\0\0\0\0\0", IMAGE_SYM_DEBUG as i16, IMAGE_SYM_CLASS_EXTERNAL, 0),
+            // index 2..3: SEARCH_NOLIBRARY (1) -> included
+            mk_sym(b"w_nolib\0", 0, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1),
+            mk_aux(0, IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY),
+            // index 4..5: SEARCH_LIBRARY (2) -> excluded
+            mk_sym(b"w_lib\0\0\0", 0, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1),
+            mk_aux(0, IMAGE_WEAK_EXTERN_SEARCH_LIBRARY),
+            // index 6..7: SEARCH_ALIAS (3) with high bits set (0x13) -> included (& 0xf)
+            mk_sym(b"w_alias\0", 0, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1),
+            mk_aux(0, IMAGE_WEAK_EXTERN_SEARCH_ALIAS | 0x10),
+            // index 8..9: dangling TagIndex -> excluded
+            mk_sym(b"w_badidx", 0, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1),
+            mk_aux(999, IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY),
+            // index 10..11: IMAGE_SYM_DEBUG target -> excluded
+            mk_sym(b"w_dbg\0\0\0", 0, IMAGE_SYM_CLASS_WEAK_EXTERNAL, 1),
+            mk_aux(1, IMAGE_WEAK_EXTERN_SEARCH_ALIAS),
+        ];
+        bytes[12..16].copy_from_slice(&(records.len() as u32).to_le_bytes());
+        for r in records {
+            bytes.extend_from_slice(&r);
+        }
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+
+        let obj = parse("weak_nolib.obj", &bytes).unwrap();
+        assert_eq!(
+            obj.weak_nolib_externals(),
+            vec![b"w_nolib".as_slice(), b"w_alias".as_slice()]
+        );
     }
 }

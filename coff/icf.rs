@@ -131,12 +131,12 @@ pub(crate) fn fold_comdat_twins<'a>(
         }));
     }
 
-    fn static_tag(comdats: &[Option<comdat::Comdat<'_>>], at: i16, sections: &[usize]) -> u8 {
+    fn static_tag(comdats: &[Option<comdat::Comdat<'_>>], at: i32, sections: &[usize]) -> u8 {
         if at <= 0 {
             6
         } else if sections.contains(&(at as usize - 1)) {
             3
-        } else if comdats[at as usize - 1].as_ref().is_some_and(|g| g.is_external) {
+        } else if comdats.get(at as usize - 1).and_then(Option::as_ref).is_some_and(|g| g.is_external) {
             4
         } else {
             5

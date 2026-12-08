@@ -1330,7 +1330,13 @@ pub(crate) fn find_or_add(link: &mut Link<'_>, name: &[u8], characteristics: u32
 }
 
 /// Aligns a synthetic append and returns its section-relative offset.
+/// Materializes any trailing uninitialized BSS extent (`virtual_extra`) as
+/// explicit zero bytes first so the appended data never aliases BSS symbols.
 pub(crate) fn append_tail(sec: &mut writer::OutputSection, align: usize, pad_byte: u8) -> usize {
+    if sec.virtual_extra > 0 {
+        sec.contents.resize(sec.contents.len() + sec.virtual_extra as usize, 0);
+        sec.virtual_extra = 0;
+    }
     let base = align_to(sec.raw_len() as u64, align as u64) as usize;
     sec.contents.resize(base - sec.deferred_len, pad_byte);
     base

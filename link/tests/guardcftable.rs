@@ -11,7 +11,7 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 
-fn check(enabled: bool, ehcont: bool, guard_options: &[&str]) {
+fn check(enabled: bool, longjmp: bool, ehcont: bool, guard_options: &[&str]) {
     let Some(tools) = tools() else {
         eprintln!("skipped: no assembler");
         return;
@@ -44,6 +44,8 @@ helper_b:
 .symidx helper_b
 .symidx helper_a
 .symidx helper_b
+.section .gljmp$y,"dr"
+.symidx helper_a
 .section .gehcont$y,"dr"
 .symidx helper_b
 .section .00cfg,"dr"
@@ -96,7 +98,7 @@ jmp *%rax
         if !enabled && label == "lld" {
             continue;
         }
-        let out = work.dir.join(format!("{label}-{enabled}.exe"));
+        let out = work.dir.join(format!("{label}-{enabled}-{longjmp}-{ehcont}.exe"));
         let result = Command::new(linker)
             .args([
                 "/MACHINE:X64",
@@ -120,9 +122,22 @@ jmp *%rax
         let table = u64_at(&bytes, at + 0x80);
         let count = u64_at(&bytes, at + 0x88);
         let flags = u32_at(&bytes, at + 0x90);
+        let lj_table = u64_at(&bytes, at + 0xb0);
+        let lj_count = u64_at(&bytes, at + 0xb8);
         let eh_table = u64_at(&bytes, at + 0x108);
         let eh_count = u64_at(&bytes, at + 0x110);
+        assert_eq!(flags & 0x10000 != 0, longjmp, "{label}");
         assert_eq!(flags & 0x400000 != 0, ehcont, "{label}");
+        if longjmp {
+            assert_eq!(lj_count, 1, "{label}");
+            let start = image.offset_of((lj_table - image.image_base) as u32).unwrap();
+            let entry = image.offset_of(image.entry_rva).unwrap();
+            let helper_a =
+                image.entry_rva.wrapping_add(9).wrapping_add(u32_at(&bytes, entry + 5));
+            assert_eq!(u32_at(&bytes, start), helper_a, "{label}");
+        } else {
+            assert_eq!((lj_table, lj_count), (0, 0), "{label}");
+        }
         if ehcont {
             assert_eq!(eh_count, 1, "{label}");
             let start = image.offset_of((eh_table - image.image_base) as u32).unwrap();
@@ -178,6 +193,8 @@ jmp *%rax
         assert_eq!(relocs.contains(&(cfg_rva + 0x80)), enabled);
         assert!(!relocs.contains(&(cfg_rva + 0x88)));
         assert!(!relocs.contains(&(cfg_rva + 0x90)));
+        assert_eq!(relocs.contains(&(cfg_rva + 0xb0)), longjmp);
+        assert!(!relocs.contains(&(cfg_rva + 0xb8)));
         assert_eq!(relocs.contains(&(cfg_rva + 0x108)), ehcont);
         assert!(!relocs.contains(&(cfg_rva + 0x110)));
         assert_eq!(run_image(&out), Some(42), "{label}");
@@ -186,13 +203,21 @@ jmp *%rax
 
 #[test]
 fn guard_cf_builds_sorted_fids_table_and_patches_load_config() {
-    check(true, false, &["/GUARD:CF"]);
+    check(true, true, false, &["/GUARD:CF"]);
+}
+#[test]
+fn guard_cf_nolongjmp_omits_longjmp_table_and_flag() {
+    check(true, false, false, &["/GUARD:CF,NOLONGJMP"]);
+}
+#[test]
+fn guard_cf_longjmp_after_nolongjmp_reenables_table() {
+    check(true, true, false, &["/GUARD:CF,NOLONGJMP", "/GUARD:LONGJMP"]);
 }
 #[test]
 fn guard_ehcont_builds_continuation_table() {
-    check(true, true, &["/GUARD:CF", "/GUARD:EHCONT"]);
+    check(true, true, true, &["/GUARD:CF,EHCONT"]);
 }
 #[test]
 fn guard_no_resolves_guard_symbols_to_zero_without_base_relocs() {
-    check(false, false, &["/GUARD:NO"]);
+    check(false, false, false, &["/GUARD:NO"]);
 }

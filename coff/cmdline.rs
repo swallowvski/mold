@@ -120,6 +120,10 @@ pub(crate) struct Args {
     pub(crate) nx_compat: bool,
     /// `/GUARD:CF` (true) or `/GUARD:NO` (false); absent says nothing.
     pub(crate) guard: Option<bool>,
+    /// Whether `/GUARD:CF` emits the longjmp target table (`true` by default
+    /// under `/GUARD:CF`, disabled by `/GUARD:NOLONGJMP`, re-enabled by
+    /// `/GUARD:LONGJMP`).
+    pub(crate) guard_longjmp: bool,
     /// Whether `/GUARD:EHCONT` enables an EH continuation table.
     pub(crate) guard_ehcont: bool,
     /// `/STACK:<reserve>[,<commit>]`: the stack sizes written to the header.
@@ -212,6 +216,7 @@ impl Args {
             no_default_libs,
             nx_compat,
             guard,
+            guard_longjmp,
             guard_ehcont,
             stack,
             heap,
@@ -571,6 +576,7 @@ where
         no_default_libs: false,
         nx_compat: true,
         guard: None,
+        guard_longjmp: false,
         guard_ehcont: false,
         stack: None,
         heap: None,
@@ -586,6 +592,8 @@ where
         manifest_inputs: Vec::new(),
         wx: false,
     };
+
+    let mut guard_longjmp_opt: Option<bool> = None;
 
     // Response files first: everything after this point sees one flat list of
     // arguments, whichever file each came from.
@@ -844,6 +852,18 @@ where
             "DELAYLOAD" => a.delay_loads.push(unquote(need()?).to_owned()),
             "LLDIGNOREENV" | "PREFETCH-INPUTS" | "-COLOR-DIAGNOSTICS" | "-NO-COLOR-DIAGNOSTICS" => {
             }
+            "DEMANGLE" => match value.map(str::to_ascii_uppercase).as_deref() {
+                None | Some("YES") | Some("NO") => {}
+                Some(other) => {
+                    return Err(format!("mold-link: /DEMANGLE:{other}: YES or NO only"));
+                }
+            },
+            "ERRORLIMIT" => {
+                let text = need()?;
+                if text.parse::<u64>().is_err() {
+                    return Err(format!("mold-link: /ERRORLIMIT:{text}: invalid limit: {text}"));
+                }
+            }
             "CALL-GRAPH-PROFILE-SORT" => match value.map(str::to_ascii_uppercase).as_deref() {
                 None | Some("YES") | Some("NO") => {}
                 Some(other) => {
@@ -922,9 +942,12 @@ where
                         "NO" => {
                             a.guard = Some(false);
                             a.guard_ehcont = false;
+                            guard_longjmp_opt = None;
                         }
                         "EHCONT" => a.guard_ehcont = true,
                         "NOEHCONT" => a.guard_ehcont = false,
+                        "LONGJMP" => guard_longjmp_opt = Some(true),
+                        "NOLONGJMP" => guard_longjmp_opt = Some(false),
                         other => {
                             return Err(format!("mold-link: invalid argument to /guard: {other}"));
                         }
@@ -1158,6 +1181,8 @@ where
             }
         }
     }
+
+    a.guard_longjmp = a.guard == Some(true) && guard_longjmp_opt.unwrap_or(true);
 
     if a.inputs.is_empty() {
         return Err("mold-link: no input files".to_owned());

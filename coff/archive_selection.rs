@@ -461,6 +461,18 @@ pub(crate) fn select_members<'a>(
         relative_shards.push(rel_s);
         wanted_shards.push(want_s);
     }
+    // Weak externals carrying SEARCH_NOLIBRARY or SEARCH_ALIAS suppress
+    // archive/import lookup for their own name without entering
+    // `defined_shards`, so aliases and DLL import thunk upgrades still see
+    // them as non-concrete definitions.
+    let mut weak_suppressed: FastSet<&'a [u8]> = FastSet::default();
+    for input in inputs.iter() {
+        if let Some(cached) = &input.cached {
+            weak_suppressed.extend(cached.weak_nolibs.iter().copied());
+        } else {
+            weak_suppressed.extend(input.object.weak_nolib_externals());
+        }
+    }
 
     // Parse all `/WHOLEARCHIVE:` members concurrently in deterministic order.
 
@@ -509,6 +521,7 @@ pub(crate) fn select_members<'a>(
             for &(name, alternate) in weaks {
                 defaults.alias(name, alternate);
             }
+            weak_suppressed.extend(meta.weak_nolibs().iter().copied());
             inputs.push(Input { name: label, object, cached });
             whole_meta.push(meta);
         }
@@ -612,6 +625,7 @@ pub(crate) fn select_members<'a>(
         let def_shards_ref = &defined_shards;
         let imp_ref = &imp_index;
         let taken_plain_ref = &taken_plain;
+        let weak_suppressed_ref = &weak_suppressed;
         let defaults_ref = &*defaults;
         let collect_shard = |s: usize| {
             // SAFETY: Each shard has disjoint mutable access to both tables.
@@ -626,6 +640,7 @@ pub(crate) fn select_members<'a>(
                         return false;
                     }
                     let direct_grew = libs_grew
+                        && !weak_suppressed_ref.contains(key.1)
                         && (sym_s.get(key).is_some_and(|slot| slot.last_li() >= prev_indexed_libs)
                             || new_imp_names.contains(plain));
                     if direct_grew || defaults_ref.aliases.contains_key(key.1) {
@@ -647,15 +662,20 @@ pub(crate) fn select_members<'a>(
                     to_remove.push((key, false));
                     continue;
                 }
-                let has_sym = sym_s.get(&key).is_some_and(|slot| {
-                    slot.as_slice().iter().any(|&(li, idx)| !libraries_ref[li].members[idx].taken)
-                });
-                let has_direct = has_sym || imp_ref.contains_key(plain);
+                let suppressed = weak_suppressed_ref.contains(name);
+                let has_sym = !suppressed
+                    && sym_s.get(&key).is_some_and(|slot| {
+                        slot.as_slice()
+                            .iter()
+                            .any(|&(li, idx)| !libraries_ref[li].members[idx].taken)
+                    });
+                let has_direct = has_sym || (!suppressed && imp_ref.contains_key(plain));
                 let has_resolvable_alias = !has_direct
                     && defaults_ref.aliases.contains_key(name)
                     && defaults_ref.aliases_for(name).into_iter().any(|alias| {
                         let key = PreHashed::new(alias);
                         !shard_contains_hashed(def_shards_ref, key)
+                            && !weak_suppressed_ref.contains(alias)
                             && !taken_plain_ref.contains(import_name(alias))
                             && (sym_get_hashed(sym_shards_ref, key).is_some_and(|slot| {
                                 slot.as_slice()
@@ -714,11 +734,26 @@ pub(crate) fn select_members<'a>(
             for i in 0..base_len {
                 let key = asked[i];
                 if defaults.aliases.contains_key(key.1)
-                    && !(sym_get_hashed(&sym_index_shards, key).is_some()
-                        || imp_index.contains_key(import_name(key.1)))
+                    && (weak_suppressed.contains(key.1)
+                        || !(sym_get_hashed(&sym_index_shards, key).is_some()
+                            || imp_index.contains_key(import_name(key.1))))
                 {
                     asked.extend(defaults.aliases_for(key.1).into_iter().map(PreHashed::new));
                 }
+            }
+            if entry_needed
+                && defaults.aliases.contains_key(entry_request.1)
+                && (weak_suppressed.contains(entry_request.1)
+                    || !(sym_get_hashed(&sym_index_shards, entry_request).is_some()
+                        || imp_index.contains_key(import_name(entry_request.1))))
+            {
+                asked.extend(
+                    defaults
+                        .aliases_for(entry_request.1)
+                        .into_iter()
+                        .map(PreHashed::new)
+                        .filter(|&alias| !shard_contains_hashed(&defined_shards, alias)),
+                );
             }
         }
         // A name the link was told to ask for (/INCLUDE:) is asked the same
@@ -728,8 +763,9 @@ pub(crate) fn select_members<'a>(
             if !shard_contains_hashed(&defined_shards, key) {
                 asked.push(key);
                 if defaults.aliases.contains_key(key.1)
-                    && !(sym_get_hashed(&sym_index_shards, key).is_some()
-                        || imp_index.contains_key(import_name(key.1)))
+                    && (weak_suppressed.contains(key.1)
+                        || !(sym_get_hashed(&sym_index_shards, key).is_some()
+                            || imp_index.contains_key(import_name(key.1))))
                 {
                     asked.extend(
                         defaults
@@ -772,7 +808,7 @@ pub(crate) fn select_members<'a>(
         // Preserve command-line library order and lookup order within each library.
         let mut hits_by_lib: BTreeMap<usize, Vec<(usize, PreHashed<'_>)>> = BTreeMap::default();
         for key in lookups.clone() {
-            if shard_contains_hashed(&defined_shards, key) {
+            if shard_contains_hashed(&defined_shards, key) || weak_suppressed.contains(key.1) {
                 continue;
             }
             let Some(slot) = sym_get_hashed(&sym_index_shards, key) else { continue };
@@ -895,6 +931,9 @@ pub(crate) fn select_members<'a>(
                 for &(h, name) in meta.symbols().0 {
                     satisfied.insert(PreHashed(h, name), ());
                 }
+                for &name in meta.weak_nolibs() {
+                    weak_suppressed.insert(name);
+                }
                 if let (Some(trace), Some(path)) = (&mut trace, &member.external) {
                     trace.thin_inputs.insert(inputs.len(), path.clone());
                 }
@@ -908,7 +947,10 @@ pub(crate) fn select_members<'a>(
         // a DLL rather than from code to place. The thunk flag records which
         // spelling the program used.
         for key in lookups {
-            if shard_contains_hashed(&defined_shards, key) || satisfied.contains_key(&key) {
+            if shard_contains_hashed(&defined_shards, key)
+                || weak_suppressed.contains(key.1)
+                || satisfied.contains_key(&key)
+            {
                 continue;
             }
             let plain = import_name(key.1);

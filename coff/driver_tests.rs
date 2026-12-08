@@ -320,6 +320,7 @@ fn linker_directives_are_split_the_way_the_format_writes_them() {
             exports: Vec::new(),
             nx_compat: true,
             guard: None,
+            guard_longjmp: false,
             guard_ehcont: false,
             stack: None,
             heap: None,
@@ -955,6 +956,7 @@ fn a_refused_library_stays_refused_however_it_was_asked_for() {
             no_default_libs: false,
             nx_compat: true,
             guard: None,
+            guard_longjmp: false,
             guard_ehcont: false,
             stack: None,
             heap: None,
@@ -1099,6 +1101,7 @@ fn a_forced_name_is_asked_once_however_it_was_promised() {
             no_default_libs: false,
             nx_compat: true,
             guard: None,
+            guard_longjmp: false,
             guard_ehcont: false,
             stack: None,
             heap: None,
@@ -1372,6 +1375,22 @@ fn export_directives_are_read_as_written() {
     // wrong rather than exporting something surprising.
     assert!(parse_export_spec("answer,SHINY", false).unwrap_err().contains("SHINY"));
     assert!(parse_export_spec("@x", false).unwrap_err().contains("ordinal"));
+    // MSVC C++ decorated names contain `@` inside the symbol name itself and
+    // must not be split as inline ordinals.
+    let cpp = parse_export_spec("?mysql_client_binlog_statement@@YAXPEAVTHD@@@Z", true).unwrap();
+    assert_eq!(cpp.external, b"?mysql_client_binlog_statement@@YAXPEAVTHD@@@Z");
+    assert_eq!(cpp.ordinal, None);
+    let cpp_ord = parse_export_spec("?foo@bar@@YAXXZ,@12,DATA", false).unwrap();
+    assert_eq!(cpp_ord.external, b"?foo@bar@@YAXXZ");
+    assert_eq!(cpp_ord.ordinal, Some(12));
+    assert!(cpp_ord.data);
+    let (_, def_cpp, _) =
+        parse_def("t.def", "EXPORTS\n  ?foo@bar@@YAXXZ @5\n  ?baz@@YAXXZ DATA\n").unwrap();
+    assert_eq!(def_cpp.len(), 2);
+    assert_eq!(def_cpp[0].external, b"?foo@bar@@YAXXZ");
+    assert_eq!(def_cpp[0].ordinal, Some(5));
+    assert_eq!(def_cpp[1].external, b"?baz@@YAXXZ");
+    assert!(def_cpp[1].data);
 }
 
 #[test]
@@ -1517,23 +1536,79 @@ fn a_module_definition_statement_written_with_a_equals_sign_reads_as_two_words()
 
 #[test]
 fn guard_options_are_read_as_measured() {
-    let guard_of = |option| match parse(&[option, "/ENTRY:answer", "/FIXED", "/OUT:a.exe", "a.obj"])
-    {
-        Ok(Command::Link(args)) => (args.guard, args.guard_ehcont),
-        Ok(_) => panic!("{option}: expected a link"),
-        Err(err) => panic!("{option}: a valid spelling was refused: {err}"),
+    let guard_of = |options: &[&str]| {
+        let mut argv: Vec<&str> = options.to_vec();
+        argv.extend_from_slice(&["/ENTRY:answer", "/FIXED", "/OUT:a.exe", "a.obj"]);
+        match parse(&argv) {
+            Ok(Command::Link(args)) => (args.guard, args.guard_longjmp, args.guard_ehcont),
+            Ok(_) => panic!("{options:?}: expected a link"),
+            Err(err) => panic!("{options:?}: a valid spelling was refused: {err}"),
+        }
     };
-    assert_eq!(guard_of("/GUARD:CF"), (Some(true), false));
-    assert_eq!(guard_of("/guard:cf,ehcont"), (Some(true), true));
-    assert_eq!(guard_of("/GUARD:EHCONT"), (None, true));
-    assert_eq!(guard_of("/GUARD:CF,EHCONT,NOEHCONT"), (Some(true), false));
-    assert_eq!(guard_of("/GUARD:CF,EHCONT,NO"), (Some(false), false));
+    assert_eq!(guard_of(&["/GUARD:CF"]), (Some(true), true, false));
+    assert_eq!(guard_of(&["/guard:cf,ehcont"]), (Some(true), true, true));
+    assert_eq!(guard_of(&["/GUARD:EHCONT"]), (None, false, true));
+    assert_eq!(guard_of(&["/GUARD:CF,EHCONT,NOEHCONT"]), (Some(true), true, false));
+    assert_eq!(guard_of(&["/GUARD:CF,EHCONT,NO"]), (Some(false), false, false));
+    assert_eq!(guard_of(&["/GUARD:CF,NOLONGJMP"]), (Some(true), false, false));
+    assert_eq!(guard_of(&["/GUARD:NOLONGJMP,CF"]), (Some(true), false, false));
+    assert_eq!(guard_of(&["/GUARD:CF,NOLONGJMP", "/GUARD:LONGJMP"]), (Some(true), true, false));
+    assert_eq!(
+        guard_of(&["/GUARD:CF,NOLONGJMP", "/GUARD:NO", "/GUARD:CF"]),
+        (Some(true), true, false)
+    );
+    assert_eq!(guard_of(&["/GUARD:LONGJMP"]), (None, false, false));
 
     let err =
         parse(&["/GUARD:LONGJUMP", "/ENTRY:answer", "/FIXED", "/OUT:a.exe", "a.obj"]).unwrap_err();
     assert!(err.contains("invalid argument to /guard: LONGJUMP"), "{err}");
     let err = parse(&["/GUARD", "/ENTRY:answer", "/FIXED", "/OUT:a.exe", "a.obj"]).unwrap_err();
     assert!(err.contains("a bare /GUARD"), "{err}");
+}
+
+#[test]
+fn demangle_and_errorlimit_options_are_validated() {
+    for ok in [
+        &["/DEMANGLE", "/OUT:a.exe", "a.obj"][..],
+        &["/DEMANGLE:YES", "/OUT:a.exe", "a.obj"],
+        &["/DEMANGLE:NO", "/OUT:a.exe", "a.obj"],
+        &["/ERRORLIMIT:0", "/OUT:a.exe", "a.obj"],
+        &["/ERRORLIMIT:20", "/OUT:a.exe", "a.obj"],
+    ] {
+        assert!(matches!(parse(ok), Ok(Command::Link(_))), "{ok:?}");
+    }
+    assert!(parse(&["/DEMANGLE:BOGUS", "/OUT:a.exe", "a.obj"]).is_err());
+    assert!(parse(&["/ERRORLIMIT:abc", "/OUT:a.exe", "a.obj"]).is_err());
+    assert!(parse(&["/ERRORLIMIT", "/OUT:a.exe", "a.obj"]).is_err());
+}
+
+#[test]
+fn def_file_exports_handle_cpp_mangled_names_and_asymmetric_equals() {
+    let text = "\
+NAME test.dll
+EXPORTS
+    ?foo@@YAXXZ
+    ??1MyClass@@UEAA@XZ @10
+    pub_left =?impl_left@@YAXXZ
+    pub_right= ?impl_right@@YAXXZ
+    pub_both = ?impl_both@@YAXXZ @5 DATA
+";
+    let (name, exports, warnings) = parse_def("cpp.def", text).expect("valid C++ .def");
+    assert_eq!(name.as_deref(), Some("test.dll"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(exports.len(), 5);
+    assert_eq!(exports[0].external, b"?foo@@YAXXZ");
+    assert_eq!(exports[0].ordinal, None);
+    assert_eq!(exports[1].external, b"??1MyClass@@UEAA@XZ");
+    assert_eq!(exports[1].ordinal, Some(10));
+    assert_eq!(exports[2].external, b"pub_left");
+    assert_eq!(exports[2].internal, b"?impl_left@@YAXXZ");
+    assert_eq!(exports[3].external, b"pub_right");
+    assert_eq!(exports[3].internal, b"?impl_right@@YAXXZ");
+    assert_eq!(exports[4].external, b"pub_both");
+    assert_eq!(exports[4].internal, b"?impl_both@@YAXXZ");
+    assert_eq!(exports[4].ordinal, Some(5));
+    assert!(exports[4].data);
 }
 
 #[test]

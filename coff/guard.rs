@@ -32,6 +32,7 @@ pub(crate) fn build_guard_tables<'a>(
     entry: Option<writer::EntryRef>,
     exports: &[ExportSpec],
     guard_cf: bool,
+    guard_longjmp: bool,
     guard_ehcont: bool,
     delay: Option<&DelayImportPlan>,
 ) -> GuardTables {
@@ -45,7 +46,7 @@ pub(crate) fn build_guard_tables<'a>(
                 let kind = match sec.name {
                     b".gfids$y" if guard_cf => 0,
                     b".giats$y" if guard_cf => 1,
-                    b".gljmp$y" if guard_cf => 2,
+                    b".gljmp$y" if guard_cf && guard_longjmp => 2,
                     b".gehcont$y" if guard_ehcont => 3,
                     _ => continue,
                 };
@@ -104,7 +105,11 @@ pub(crate) fn build_guard_tables<'a>(
         entries.sort_unstable();
         entries.dedup();
     }
-    let mut flags = if guard_cf { 0x100 | 0x400 | 0x10000 } else { 0 };
+    let mut flags = if guard_cf {
+        0x100 | 0x400 | if guard_longjmp { 0x10000 } else { 0 }
+    } else {
+        0
+    };
     if guard_ehcont && !lists[3].is_empty() {
         flags |= 0x400000;
     }

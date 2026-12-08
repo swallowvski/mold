@@ -240,6 +240,20 @@ fn classify(data: &[u8]) -> (bool, bool) {
     // file keeps its section count, which is what Microsoft's tools and
     // LLVM's reader look at. The `IMAGE_FILE_LIBRARY` characteristic is not
     // dependable: `kernel32.lib` sets it on none of its members.
+    if crate::coff::is_bigobj(data) {
+        let header = record_from_bytes::<crate::coff::AnonObjectHeaderBigObj>(data);
+        let machine = header.machine.get();
+        return (
+            matches!(
+                machine,
+                crate::consts::IMAGE_FILE_MACHINE_AMD64
+                    | crate::consts::IMAGE_FILE_MACHINE_I386
+                    | crate::consts::IMAGE_FILE_MACHINE_ARM64
+                    | crate::consts::IMAGE_FILE_MACHINE_UNKNOWN
+            ),
+            false,
+        );
+    }
     if crate::import::is_import_member(data) {
         return (false, true);
     }
@@ -559,5 +573,24 @@ mod tests {
             Archive::parse("thin.lib", &bytes),
             Err(ArchiveError::MalformedHeader { .. })
         ));
+    }
+
+    #[test]
+    fn classify_recognizes_coff_bigobj_and_distinguishes_from_import() {
+        let mut bigobj = vec![0u8; 56];
+        bigobj[0..2].copy_from_slice(&0u16.to_le_bytes());
+        bigobj[2..4].copy_from_slice(&0xffffu16.to_le_bytes());
+        bigobj[4..6].copy_from_slice(&2u16.to_le_bytes());
+        bigobj[6..8].copy_from_slice(&crate::coff::IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        bigobj[12..28].copy_from_slice(&crate::coff::BIGOBJ_MAGIC);
+        assert_eq!(classify(&bigobj), (true, false));
+
+        // Truncated BigObj header must not be misclassified as an object or import.
+        assert_eq!(classify(&bigobj[..20]), (false, false));
+
+        // Short import header (version 0, sig1=0, sig2=0xffff) is an import member.
+        let mut short_imp = vec![0u8; 20];
+        short_imp[2..4].copy_from_slice(&0xffffu16.to_le_bytes());
+        assert_eq!(classify(&short_imp), (false, true));
     }
 }

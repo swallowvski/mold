@@ -20,7 +20,7 @@ use crate::exports::{ExportTarget, build_export_table, import_library_path};
 use crate::file_io::{FastOutput, FileStamp};
 use crate::fork_exit::fast_exit;
 use crate::guard::{build_guard_tables, patch_guard_tables};
-use crate::hash::{FastSet, fast_hash_bytes};
+use crate::hash::{FastMap, FastSet, fast_hash_bytes};
 use crate::import_tables::{
     import_name, patch_delay_imports, patch_imports, place_delay_imports, place_imports,
     prune_unreferenced_imports,
@@ -36,7 +36,7 @@ use crate::parallel::{configured_threads, parallel_map, parallel_sort_by};
 use crate::passes::{collect_base_relocs, copy_and_relocate_into, resolve_targets};
 use crate::resource::{self, ResourceEntry, ResourceId};
 use crate::symbols::{
-    Definition, add_alias_definitions, collect_definitions, display, entry_ref, find_entry,
+    Definition, SymId, add_alias_definitions, collect_definitions, display, entry_ref, find_entry,
 };
 use crate::{implib, pdb, relocate, writer};
 
@@ -310,8 +310,14 @@ fn link_request(
         let mut needed: FastSet<&[u8]> = FastSet::default();
         for name in &defaults.forces {
             needed.insert(name.as_slice());
+            if let Some(plain) = name.strip_prefix(b"__imp_") {
+                needed.insert(plain);
+            }
             for alias in defaults.aliases_for(name) {
                 needed.insert(alias);
+                if let Some(plain) = alias.strip_prefix(b"__imp_") {
+                    needed.insert(plain);
+                }
             }
         }
         let found_per_input = parallel_map(&inputs, |input| {
@@ -330,6 +336,7 @@ fn link_request(
         let import_set: FastSet<&[u8]> = imports.iter().map(|i| i.name.as_slice()).collect();
         let is_answered = |candidate: &[u8]| {
             defined.contains(candidate)
+                || candidate.strip_prefix(b"__imp_").is_some_and(|plain| defined.contains(plain))
                 || import_set.contains(candidate)
                 || import_set.contains(import_name(candidate))
         };
@@ -630,6 +637,31 @@ fn link_request(
     // A name that folded away under `/OPT:ICF` answers wherever its survivor
     // came to rest -- so does the entry point if the link names one, and so
     // does every table that asks by name rather than by relocation.
+    if !link.folded_sections.is_empty() {
+        let mut by_file: FastMap<usize, FastMap<usize, (usize, u32, usize)>> = FastMap::default();
+        for (&(foi, fsi), &(soi, ssi)) in &link.folded_sections {
+            if let Some((gi, offset)) = link.placed[soi].get(ssi).copied().flatten() {
+                by_file.entry(foi).or_default().insert(fsi, (gi, offset as u32, soi));
+            }
+        }
+        for (foi, secs) in by_file {
+            for sym in &link.inputs[foi].object.symbols {
+                if sym.record.storage_class == IMAGE_SYM_CLASS_EXTERNAL && !sym.name.is_empty() {
+                    let sec = sym.record.section_number.get();
+                    if sec > 0
+                        && let Some(&(gi, offset, soi)) = secs.get(&(sec as usize - 1))
+                    {
+                        provided.entry(sym.name.to_vec()).or_insert(Definition {
+                            section: gi,
+                            offset: offset + sym.record.value.get(),
+                            file: soi,
+                            public_type: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
     for (key, &(soi, ssi)) in &link.folded {
         if let Some((gi, offset)) = link.placed[soi].get(ssi).copied().flatten() {
             provided.entry(key.to_vec()).or_insert(Definition {
@@ -649,6 +681,107 @@ fn link_request(
         });
     }
     add_alias_definitions(&mut provided, &definitions, &defaults);
+    // Locally defined symbol imported (LNK4217): when a live section, root, or
+    // export references `__imp_<sym>` via `__declspec(dllimport)` but `<sym>`
+    // is defined in this same image (common in monolithic DLL builds like
+    // TensorFlow), synthesize an 8-byte pointer slot in `.rdata` pointing to
+    // `<sym>` (with a DIR64 base relocation unless `<sym>` is a constant),
+    // matching `link.exe` and `lld-link`.
+    let mut local_imp_slots: Vec<(usize, u32, Definition)> = Vec::new();
+    {
+        let mut candidates: FastMap<SymId, (&[u8], Definition)> = FastMap::default();
+        for (id, &name) in link.sym_table.names.iter().enumerate() {
+            let Some(plain) = name.strip_prefix(b"__imp_") else { continue };
+            if definitions.get(name).is_some() || provided.contains_key(name) {
+                continue;
+            }
+            if let Some(&target_def) = definitions.get(plain).or_else(|| provided.get(plain))
+                && (target_def.section < link.sections.len()
+                    || target_def.section == relocate::ABSOLUTE
+                    || target_def.section == relocate::CONSTANT)
+            {
+                candidates.insert(id as SymId, (name, target_def));
+            }
+        }
+        if !candidates.is_empty() {
+            let mut live_ids: FastSet<SymId> = FastSet::default();
+            for root in &roots {
+                if let Some(id) = link.sym_table.lookup(root)
+                    && candidates.contains_key(&id)
+                {
+                    live_ids.insert(id);
+                }
+                for alias in defaults.aliases_for(root) {
+                    if let Some(id) = link.sym_table.lookup(alias)
+                        && candidates.contains_key(&id)
+                    {
+                        live_ids.insert(id);
+                    }
+                }
+            }
+            let obj_indices: Vec<usize> = (0..link.inputs.len()).collect();
+            let per_obj = parallel_map(&obj_indices, |&oi| {
+                let obj = &link.inputs[oi].object;
+                let sym_ids = &link.sym_table.obj_sym_ids[oi];
+                let mut hits = Vec::new();
+                if !sym_ids.iter().any(|id| candidates.contains_key(id)) {
+                    return hits;
+                }
+                for (si, placed) in link.placed[oi].iter().enumerate() {
+                    if placed.is_none() {
+                        continue;
+                    }
+                    for reloc in obj.sections[si].relocations {
+                        let record = reloc.symbol_table_index.get() as usize;
+                        let Some(pos) = obj
+                            .sym_index_to_pos
+                            .get(record)
+                            .copied()
+                            .filter(|&p| p != u32::MAX)
+                        else {
+                            continue;
+                        };
+                        let id = sym_ids[pos as usize];
+                        if candidates.contains_key(&id) {
+                            hits.push(id);
+                        }
+                    }
+                }
+                hits
+            });
+            for hits in per_obj {
+                live_ids.extend(hits);
+            }
+            if !live_ids.is_empty() {
+                let mut sorted_ids: Vec<SymId> = live_ids.into_iter().collect();
+                sorted_ids.sort_unstable();
+                let rdata = find_or_add(
+                    &mut link,
+                    b".rdata",
+                    IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+                );
+                let base = append_tail(&mut link.sections[rdata], 8, 0);
+                let new_len = link.sections[rdata].contents.len() + sorted_ids.len() * 8;
+                link.sections[rdata].contents.resize(new_len, 0);
+                local_imp_slots.reserve(sorted_ids.len());
+                for (idx, id) in sorted_ids.into_iter().enumerate() {
+                    let (imp_name, target_def) = candidates[&id];
+                    let slot_off = (base + idx * 8) as u32;
+                    provided.insert(
+                        imp_name.to_vec(),
+                        Definition {
+                            section: rdata,
+                            offset: slot_off,
+                            file: usize::MAX,
+                            public_type: None,
+                        },
+                    );
+                    local_imp_slots.push((rdata, slot_off, target_def));
+                }
+                add_alias_definitions(&mut provided, &definitions, &defaults);
+            }
+        }
+    }
     // A `/DLL` whose entry was not named asks the libraries for the CRT's
     // library startup, the name `lld-link` defaults to, underscore and all
     // (measured: stop with `undefined symbol: _DllMainCRTStartup` when
@@ -683,6 +816,7 @@ fn link_request(
         entry,
         &export_specs,
         guard_cf,
+        args.guard_longjmp,
         args.guard_ehcont,
         delay_placed.as_ref(),
     );
@@ -765,6 +899,11 @@ fn link_request(
                     sections[entry.slot.0].rva + entry.slot.1,
                     relocate::IMAGE_REL_BASED_DIR64,
                 ));
+            }
+        }
+        for &(gi, slot_off, target_def) in &local_imp_slots {
+            if target_def.section != relocate::CONSTANT {
+                moved.push((sections[gi].rva + slot_off, relocate::IMAGE_REL_BASED_DIR64));
             }
         }
         if moved.is_empty() {
@@ -908,6 +1047,17 @@ fn link_request(
         patch_guard_tables(image, &sections, &guard_tables);
         if let Some(plan) = &delay_placed {
             patch_delay_imports(image, &sections, plan, delay_helper, options.image_base)?;
+        }
+        for &(gi, slot_off, target_def) in &local_imp_slots {
+            let va = if target_def.section == relocate::CONSTANT {
+                u64::from(target_def.offset)
+            } else if target_def.section == relocate::ABSOLUTE {
+                options.image_base + u64::from(target_def.offset)
+            } else {
+                options.image_base + u64::from(sections[target_def.section].rva + target_def.offset)
+            };
+            let at = slot_off as usize;
+            section_bytes_mut(image, &sections[gi])[at..at + 8].copy_from_slice(&va.to_le_bytes());
         }
         if guard_cf {
             let config = ["_load_config_used", "__load_config_used"].iter().find_map(|name| {
@@ -1246,6 +1396,7 @@ fn link_request(
     if delta_enabled
         && selection_enabled
         && !pe_diagnostics
+        && local_imp_slots.is_empty()
         && let (Some(daemon), Some(key)) = (daemon.as_deref_mut(), &target_key)
         && daemon.target_cache[key].selection.is_some()
     {

@@ -7,7 +7,11 @@ mod common;
 use std::fs;
 
 use common::*;
-use mold_coff::coff::{FileHeader, IMAGE_SYM_CLASS_WEAK_EXTERNAL, SymbolRecord, record_from_bytes};
+use mold_coff::coff::{
+    FileHeader, IMAGE_SYM_CLASS_WEAK_EXTERNAL, IMAGE_WEAK_EXTERN_SEARCH_ALIAS,
+    IMAGE_WEAK_EXTERN_SEARCH_LIBRARY, IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY, SymbolRecord,
+    record_from_bytes,
+};
 
 /// `.weak wanted`, as an assembler writes it: the object asks for `wanted`
 /// and leaves a marker naming what it would fall back on, which lives in a
@@ -229,4 +233,116 @@ fn add_weak_external(from: &std::path::Path, to: &std::path::Path, weak: &[u8], 
     out[12..16].copy_from_slice(&((count + 2) as u32).to_le_bytes());
 
     fs::write(to, &out).expect("the weak-external object could not be written");
+}
+
+fn add_weak_external_with_search(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    weak: &[u8],
+    alternate: &[u8],
+    search_type: u32,
+) {
+    let bytes = fs::read(from).expect("the fixture object could not be read");
+    let header = record_from_bytes::<FileHeader>(&bytes);
+    let table = header.pointer_to_symbol_table.get() as usize;
+    let count = header.number_of_symbols.get() as usize;
+    let object = mold_coff::reader::parse("provider.obj", &bytes).expect("the fixture object");
+    let target = object
+        .symbols
+        .iter()
+        .find(|sym| sym.name == alternate)
+        .expect("alternate symbol present");
+    let index = target.index as u32;
+
+    let mut record = [0u8; 18];
+    record[0..weak.len().min(8)].copy_from_slice(&weak[..weak.len().min(8)]);
+    record[16] = IMAGE_SYM_CLASS_WEAK_EXTERNAL;
+    record[17] = 1;
+    let mut aux = [0u8; 18];
+    aux[0..4].copy_from_slice(&index.to_le_bytes());
+    aux[4..8].copy_from_slice(&search_type.to_le_bytes());
+
+    let table_end = table + count * size_of::<SymbolRecord>();
+    let mut out = bytes[..table_end].to_vec();
+    out.extend_from_slice(&record);
+    out.extend_from_slice(&aux);
+    out.extend_from_slice(&bytes[table_end..]);
+    out[12..16].copy_from_slice(&((count + 2) as u32).to_le_bytes());
+    fs::write(to, &out).expect("the weak-external object could not be written");
+}
+
+#[test]
+fn weak_search_nolibrary_suppresses_archive_while_search_library_pulls_member() {
+    let Some(tools) = tools() else {
+        eprintln!("skipped: no COFF assembler found");
+        return;
+    };
+    if tools.ar.is_none() {
+        eprintln!("skipped: no archiver found");
+        return;
+    }
+    let Some(work) = work(&tools, "weakext") else {
+        eprintln!("skipped: the weak-external fixtures could not be assembled");
+        return;
+    };
+
+    // Assemble a caller that returns `wanted()`'s exit code directly, a
+    // fallback provider defining `real` returning 42, and a static library
+    // defining `wanted` returning 99.
+    let caller_src = work.dir.join("weak_caller.s");
+    let caller_obj = work.dir.join("weak_caller.obj");
+    let prov_src = work.dir.join("weak_prov.s");
+    let prov_obj = work.dir.join("weak_prov.obj");
+    let lib_src = work.dir.join("libwanted.s");
+    let lib_obj = work.dir.join("libwanted.obj");
+    fs::write(&caller_src, ".text\n.globl entry\nentry:\n jmp wanted\n").unwrap();
+    fs::write(&prov_src, ".text\n.globl real\nreal:\n movl $42, %eax\n ret\n").unwrap();
+    fs::write(&lib_src, ".text\n.globl wanted\nwanted:\n movl $99, %eax\n ret\n").unwrap();
+    for (name, src, obj) in [
+        ("caller", &caller_src, &caller_obj),
+        ("prov", &prov_src, &prov_obj),
+        ("libwanted", &lib_src, &lib_obj),
+    ] {
+        let (code, text) = run(
+            &tools.clang,
+            &[
+                "--target=x86_64-pc-windows-msvc",
+                "-c",
+                src.to_str().unwrap(),
+                "-o",
+                obj.to_str().unwrap(),
+            ],
+            &work.dir.join(format!("{name}.log")),
+        );
+        assert_eq!(code, Some(0), "assembly failed for {name}: {text}");
+    }
+    let lib = work.dir.join("libwanted.lib");
+    assert!(archive(&tools, &lib, &[lib_obj.as_path()]), "archive creation failed");
+
+    // Attach `wanted` as a weak external pointing to `real` with each search
+    // mode and verify archive selection matches `lld-link`.
+    for (tag, search_type, expected) in [
+        ("nolib", IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY, 42),
+        ("alias", IMAGE_WEAK_EXTERN_SEARCH_ALIAS, 42),
+        ("library", IMAGE_WEAK_EXTERN_SEARCH_LIBRARY, 99),
+    ] {
+        let weak_obj = work.dir.join(format!("weak_{tag}.obj"));
+        add_weak_external_with_search(&prov_obj, &weak_obj, b"wanted", b"real", search_type);
+        let ours = work.dir.join(format!("weak_{tag}.exe"));
+        let inputs = [caller_obj.clone(), weak_obj.clone(), lib.clone()];
+        let refs: Vec<&std::path::Path> = inputs.iter().map(|p| p.as_path()).collect();
+        link_ours(&work, &ours, &refs);
+        assert_eq!(run_image(&ours), Some(expected), "mold-link mismatch for {tag}");
+
+        // `lld-link` suppresses archive lookup for all weak externals (even
+        // `SEARCH_LIBRARY`), whereas `mold-link` follows the PE/COFF spec and
+        // searches archives for `SEARCH_LIBRARY` while suppressing lookup for
+        // `SEARCH_NOLIBRARY` and `SEARCH_ALIAS`.
+        if search_type != IMAGE_WEAK_EXTERN_SEARCH_LIBRARY {
+            let reference = work.dir.join(format!("weak_{tag}_ref.exe"));
+            if link_reference(&tools, &work, &reference, &refs) {
+                assert_eq!(run_image(&reference), Some(expected), "lld-link mismatch for {tag}");
+            }
+        }
+    }
 }

@@ -105,8 +105,26 @@ pub(crate) fn definition_of_result<'a>(
                 // The other case of a COMDAT is answered by the copy that was
                 // kept, which has the same name and the same value.
                 let si = sec as usize - 1;
+                let Some(loser_sec) = link.inputs[object].object.sections.get(si) else {
+                    return Err(format!(
+                        "mold-link: a relocation refers to {}, which names section {} outside {}",
+                        display(sym.name),
+                        sec,
+                        link.inputs[object].name,
+                    ));
+                };
                 let group = link.comdats[object].get(si).and_then(Option::as_ref);
-                let head_si = group.and_then(|g| g.parent).unwrap_or(si);
+                let mut head_si = si;
+                for _ in 0..8 {
+                    let Some(parent) = link.comdats[object]
+                        .get(head_si)
+                        .and_then(Option::as_ref)
+                        .and_then(|g| g.parent)
+                    else {
+                        break;
+                    };
+                    head_si = parent;
+                }
                 // `/OPT:ICF` may have folded this copy onto an identical one
                 // that came first: the survivor's matching section, by the
                 // name the group gives it, answers at the same distance into
@@ -117,31 +135,95 @@ pub(crate) fn definition_of_result<'a>(
                             .filter(|g| g.is_external)
                             .and_then(|g| link.folded.get(g.key).copied())
                     });
-                if let Some((soi, ssi)) = folded_survivor
-                    && let Some(s) = (0..link.placed[soi].len()).find(|&s| {
+                if let Some((soi, ssi)) = folded_survivor {
+                    let loser_name = loser_sec.name;
+                    let loser_base = name_base(loser_name);
+                    let matches_member = |s: usize| {
                         link.placed[soi][s].is_some()
                             && (s == ssi
                                 || link.comdats[soi]
                                     .get(s)
                                     .and_then(Option::as_ref)
                                     .is_some_and(|g| g.parent == Some(ssi)))
-                            && name_base(link.inputs[soi].object.sections[s].name)
-                                == name_base(
-                                    link.inputs[object].object.sections[sec as usize - 1].name,
-                                )
-                    })
-                    && let Some((gi, offset)) = link.placed[soi][s]
-                {
-                    return Ok(Some(relocate::Target {
-                        section: gi,
-                        offset: offset as u32 + sym.record.value.get(),
-                    }));
+                    };
+                    let matched = (0..link.placed[soi].len())
+                        .find(|&s| {
+                            matches_member(s) && link.inputs[soi].object.sections[s].name == loser_name
+                        })
+                        .or_else(|| {
+                            (0..link.placed[soi].len()).find(|&s| {
+                                matches_member(s)
+                                    && name_base(link.inputs[soi].object.sections[s].name)
+                                        == loser_base
+                            })
+                        });
+                    if let Some(s) = matched
+                        && let Some((gi, offset)) = link.placed[soi][s]
+                    {
+                        return Ok(Some(relocate::Target {
+                            section: gi,
+                            offset: offset as u32 + sym.record.value.get(),
+                        }));
+                    }
                 }
-                if (sym.record.storage_class == IMAGE_SYM_CLASS_EXTERNAL
-                    || group.is_some_and(|g| g.is_external))
+                if sym.record.storage_class == IMAGE_SYM_CLASS_EXTERNAL
                     && let Some(d) = definitions.get(sym.name).or_else(|| provided.get(sym.name))
                 {
                     return Ok(Some(relocate::Target { section: d.section, offset: d.offset }));
+                }
+                // A relocation referencing a static/section symbol (such as `.text`)
+                // inside a losing external COMDAT copy resolves to the winning copy
+                // of that COMDAT group (or its matching associative section).
+                if let Some(group) = group
+                    && group.is_external
+                    && let Some(d) = definitions.get(group.key).or_else(|| provided.get(group.key))
+                {
+                    if group.parent.is_none() {
+                        if d.file < link.placed.len()
+                            && let Some((gi, offset)) = (0..link.placed[d.file].len()).find_map(|s| {
+                                let placed = link.placed[d.file][s]?;
+                                let g = link.comdats[d.file].get(s)?.as_ref()?;
+                                (g.is_external && g.parent.is_none() && g.key == group.key)
+                                    .then_some(placed)
+                            })
+                        {
+                            return Ok(Some(relocate::Target {
+                                section: gi,
+                                offset: offset as u32 + sym.record.value.get(),
+                            }));
+                        }
+                        if d.section < link.sections.len()
+                            && let Some(base) = d.offset.checked_sub(group.value)
+                        {
+                            return Ok(Some(relocate::Target {
+                                section: d.section,
+                                offset: base + sym.record.value.get(),
+                            }));
+                        }
+                    } else if d.file < link.placed.len() {
+                        let soi = d.file;
+                        let loser_name = loser_sec.name;
+                        let loser_base = name_base(loser_name);
+                        let find_assoc = |exact: bool| {
+                            (0..link.placed[soi].len()).find_map(|s| {
+                                let placed = link.placed[soi][s]?;
+                                let g = link.comdats[soi].get(s)?.as_ref()?;
+                                let name_ok = if exact {
+                                    link.inputs[soi].object.sections[s].name == loser_name
+                                } else {
+                                    name_base(link.inputs[soi].object.sections[s].name) == loser_base
+                                };
+                                (g.is_external && g.key == group.key && g.parent.is_some() && name_ok)
+                                    .then_some(placed)
+                            })
+                        };
+                        if let Some((gi, offset)) = find_assoc(true).or_else(|| find_assoc(false)) {
+                            return Ok(Some(relocate::Target {
+                                section: gi,
+                                offset: offset as u32 + sym.record.value.get(),
+                            }));
+                        }
+                    }
                 }
                 // Say which group swallowed the section, so a wrong group
                 // identity can be seen in the message itself: the name asked
@@ -151,7 +233,7 @@ pub(crate) fn definition_of_result<'a>(
                      no bytes{}",
                     display(sym.name),
                     link.inputs[object].name,
-                    display(link.inputs[object].object.sections[sec as usize - 1].name),
+                    display(loser_sec.name),
                     match group {
                         Some(group) => format!(", filed under the group {}", display(group.key)),
                         None => " (no group)".to_string(),

@@ -54,10 +54,11 @@ pub const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 pub const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 pub const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
-// The SectionNumber field of a symbol record.
-pub const IMAGE_SYM_UNDEFINED: i16 = 0;
-pub const IMAGE_SYM_ABSOLUTE: i16 = -1;
-pub const IMAGE_SYM_DEBUG: i16 = -2;
+// The SectionNumber field of a symbol record (32-bit in BigObj, sign-extended
+// from i16 in standard COFF).
+pub const IMAGE_SYM_UNDEFINED: i32 = 0;
+pub const IMAGE_SYM_ABSOLUTE: i32 = -1;
+pub const IMAGE_SYM_DEBUG: i32 = -2;
 
 // The StorageClass field of a symbol record.
 pub const IMAGE_SYM_CLASS_EXTERNAL_DEFINITION: u8 = 1;
@@ -68,6 +69,11 @@ pub const IMAGE_SYM_CLASS_LABEL: u8 = 6;
 // machine carry for a weak external: both `cl.exe` and `clang` write it, and
 // `dumpbin` prints the record as `WeakExternal`.
 pub const IMAGE_SYM_CLASS_WEAK_EXTERNAL: u8 = 105;
+
+// Characteristics of Auxiliary Format 3 (Weak Externals).
+pub const IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY: u32 = 1;
+pub const IMAGE_WEAK_EXTERN_SEARCH_LIBRARY: u32 = 2;
+pub const IMAGE_WEAK_EXTERN_SEARCH_ALIAS: u32 = 3;
 
 // The Type field of a relocation record, for AMD64.
 pub const IMAGE_REL_AMD64_ABSOLUTE: u16 = 0x0000;

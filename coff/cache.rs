@@ -36,6 +36,7 @@ pub(crate) struct CachedObject {
     pub(crate) object: Arc<reader::Object<'static>>,
     pub(crate) drectves: Vec<&'static [u8]>,
     pub(crate) weaks: Box<WeakExternals<'static>>,
+    pub(crate) weak_nolibs: Box<[&'static [u8]]>,
     pub(crate) defined_exts: Box<DefinedExternals<'static>>,
     pub(crate) refs: Box<ObjectReferences<'static>>,
     pub(crate) comdats: Vec<Option<comdat::Comdat<'static>>>,
@@ -48,6 +49,7 @@ impl CachedObject {
     pub(crate) fn new(object: Arc<reader::Object<'static>>, backing: Arc<[u8]>) -> Self {
         let drectves = extract_drectves(&object);
         let weaks = object.weak_externals().into_boxed_slice();
+        let weak_nolibs = object.weak_nolib_externals().into_boxed_slice();
         let defined_exts: Box<DefinedExternals<'static>> =
             defines_of_object(&object).map(|name| (fast_hash_bytes(name), name)).collect();
         let refs: Box<ObjectReferences<'static>> = references_of_object(&object)
@@ -59,6 +61,7 @@ impl CachedObject {
         defined_exts.hash(&mut hash);
         refs.hash(&mut hash);
         weaks.hash(&mut hash);
+        weak_nolibs.hash(&mut hash);
         drectves.hash(&mut hash);
         comdats.len().hash(&mut hash);
         for group in &comdats {
@@ -71,6 +74,7 @@ impl CachedObject {
             object,
             drectves,
             weaks,
+            weak_nolibs,
             defined_exts,
             refs,
             comdats,
@@ -100,6 +104,7 @@ impl CachedObject {
             + object.sym_index_to_pos.capacity() * size_of::<u32>()
             + self.drectves.capacity() * size_of::<&[u8]>()
             + std::mem::size_of_val(self.weaks.as_ref())
+            + std::mem::size_of_val(self.weak_nolibs.as_ref())
             + std::mem::size_of_val(self.defined_exts.as_ref())
             + std::mem::size_of_val(self.refs.as_ref())
             + self.comdats.capacity() * size_of::<Option<comdat::Comdat<'_>>>()

@@ -76,14 +76,21 @@ pub(crate) fn drop_unreachable<'a>(
     };
     // Directive names need not have a symbol record of their own, notably
     // /INCLUDE roots and intermediate names in an alias chain.
-    let lookup_section = |mut name| {
-        for _ in 0..8 {
-            if let Some(section) = sym_table.lookup(name).and_then(direct) {
+    let lookup_exact = |name: &[u8]| {
+        if let Some(section) = sym_table.lookup(name).and_then(direct) {
+            return Some(section);
+        }
+        let mut cur = aliases.get(name)?.as_slice();
+        for _ in 0..7 {
+            if let Some(section) = sym_table.lookup(cur).and_then(direct) {
                 return Some(section);
             }
-            name = aliases.get(name)?.as_slice();
+            cur = aliases.get(cur)?.as_slice();
         }
         None
+    };
+    let lookup_section = |name: &[u8]| {
+        lookup_exact(name).or_else(|| name.strip_prefix(b"__imp_").and_then(lookup_exact))
     };
     let alias_def: FastMap<SymId, (u32, u32)> = aliases
         .keys()
@@ -109,12 +116,49 @@ pub(crate) fn drop_unreachable<'a>(
                     return (oi as u32, (section - 1) as u32);
                 }
                 let id = sym_table.obj_sym_ids[oi][pos];
-                if id == NO_SYM {
+                let is_dropped_external_comdat = section > 0
+                    && comdats[oi]
+                        .get((section - 1) as usize)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|g| g.is_external);
+                let target = if sym.record.storage_class == IMAGE_SYM_CLASS_STATIC
+                    && is_dropped_external_comdat
+                {
+                    None
+                } else if id == NO_SYM {
                     // A local definition in a discarded section could previously
                     // reach a kept definition of the same name.
-                    return lookup_section(sym.name).unwrap_or(UNRESOLVED);
+                    lookup_section(sym.name)
+                } else {
+                    direct(id)
+                        .or_else(|| alias_def.get(&id).copied())
+                        .or_else(|| sym.name.strip_prefix(b"__imp_").and_then(lookup_exact))
+                };
+                if let Some(hit) = target {
+                    return hit;
                 }
-                direct(id).or_else(|| alias_def.get(&id).copied()).unwrap_or(UNRESOLVED)
+                if section > 0 {
+                    let mut head_si = (section - 1) as usize;
+                    for _ in 0..8 {
+                        let Some(parent) = comdats[oi]
+                            .get(head_si)
+                            .and_then(Option::as_ref)
+                            .and_then(|g| g.parent)
+                        else {
+                            break;
+                        };
+                        head_si = parent;
+                    }
+                    let key_id =
+                        sym_table.comdat_key_ids[oi].get(head_si).copied().unwrap_or(NO_SYM);
+                    if key_id != NO_SYM
+                        && let Some(winner) =
+                            direct(key_id).or_else(|| alias_def.get(&key_id).copied())
+                    {
+                        return winner;
+                    }
+                }
+                UNRESOLVED
             })
             .collect::<Vec<_>>()
     };

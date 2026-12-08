@@ -3,10 +3,10 @@
 //!
 //! An object file marks such a section with `IMAGE_SCN_LNK_COMDAT` in its
 //! section header and puts the rest in the auxiliary record of the static
-//! symbol that names the section. The field at offset 12 is the section
-//! number, except in an associative section, where it is the number of the
-//! section the group's head is in; the field at offset 16 is the selection
-//! kind, and zero when the bit was set without a group being described.
+//! symbol that names the section. Bytes 12..14 hold the low 16 bits of the
+//! associated section number (and for COFF BigObj, bytes 16..18 hold the high
+//! 16 bits); byte 14 holds the selection kind, and zero when the bit was set
+//! without a group being described.
 //!
 //! The selection numbers are one above the format's table: what the table
 //! calls `IMAGE_COMDAT_SELECT_ANY` (1) is written as 2, and `ASSOCIATIVE` (4)
@@ -52,11 +52,17 @@ pub fn of<'a>(object: &reader::Object<'a>, section: usize, depth: u8) -> Option<
             && s.record.section_number.get() as usize == section + 1
             && s.aux.len() >= 16
     })?;
-    let selection = u16::from_le_bytes([def.aux[14], def.aux[15]]);
+    let selection = u16::from(def.aux[14]);
     if selection == 0 {
         return None;
     }
-    let linked = u16::from_le_bytes([def.aux[12], def.aux[13]]) as usize;
+    let linked_lo = u16::from_le_bytes([def.aux[12], def.aux[13]]);
+    let linked_hi = if object.is_bigobj && def.aux.len() >= 18 {
+        u16::from_le_bytes([def.aux[16], def.aux[17]])
+    } else {
+        0
+    };
+    let linked = ((u32::from(linked_hi) << 16) | u32::from(linked_lo)) as usize;
 
     if selection == u16::from(IMAGE_COMDAT_SELECT_ASSOCIATIVE) {
         let parent = parent(linked, section)?;
@@ -147,9 +153,15 @@ pub fn all<'a>(object: &reader::Object<'a>, depth: u8) -> Vec<Option<Comdat<'a>>
             }
         }
         if symbol.record.storage_class == IMAGE_SYM_CLASS_STATIC && symbol.aux.len() >= 16 {
+            let linked_lo = u16::from_le_bytes([symbol.aux[12], symbol.aux[13]]);
+            let linked_hi = if object.is_bigobj && symbol.aux.len() >= 18 {
+                u16::from_le_bytes([symbol.aux[16], symbol.aux[17]])
+            } else {
+                0
+            };
             defs[si].get_or_insert((
-                u16::from_le_bytes([symbol.aux[14], symbol.aux[15]]),
-                u16::from_le_bytes([symbol.aux[12], symbol.aux[13]]) as usize,
+                u16::from(symbol.aux[14]),
+                ((u32::from(linked_hi) << 16) | u32::from(linked_lo)) as usize,
             ));
         }
         if symbol.aux.is_empty() && symbol.name != sec.name {
@@ -569,5 +581,97 @@ mod tests {
         );
         let groups = comdats(&bytes);
         assert!(groups[0].is_none(), "a section associative to itself was grouped");
+    }
+
+    #[test]
+    fn standard_coff_aux_pad2_is_not_read_as_high_section_number() {
+        let mut bytes = group_object(
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_LNK_COMDAT,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_LNK_COMDAT,
+            IMAGE_COMDAT_SELECT_ANY as u16,
+            (1, IMAGE_COMDAT_SELECT_ASSOCIATIVE as u16),
+        );
+        // Set Pad2 (bytes 16..18) of the associative section's 18-byte aux record
+        // to non-zero junk; standard COFF must ignore it rather than combining it
+        // as a BigObj HighNumber.
+        let symtab = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        // Records: 0=.text, 1=aux(.text), 2=key, 3=.xdata, 4=aux(.xdata)
+        let aux_off = symtab + 4 * 18;
+        bytes[aux_off + 16..aux_off + 18].copy_from_slice(&0x1234u16.to_le_bytes());
+
+        let obj = reader::parse("pad2.obj", &bytes).unwrap();
+        assert!(!obj.is_bigobj);
+        let groups = all(&obj, 8);
+        let tail = groups[1].as_ref().expect("associative section must still link to head 0");
+        assert_eq!(tail.parent, Some(0));
+        assert_eq!(tail.key, b"key");
+    }
+
+    #[test]
+    fn bigobj_associative_comdat_uses_high_section_number() {
+        // Synthesize a minimal COFF BigObj with 65,537 sections where section
+        // 65,537 (1-based) is associative to head section 65,536 (0x10000:
+        // low=0, high=1).
+        let num_sections = 65_537u32;
+        let shdr_off = 56usize;
+        let sym_off = shdr_off + num_sections as usize * 40;
+        let num_syms = 5u32; // head sec + aux + key + assoc sec + aux
+        let mut buf = Vec::with_capacity(sym_off + num_syms as usize * 20 + 4);
+
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0xffffu16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&BIGOBJ_MAGIC);
+        buf.extend_from_slice(&[0u8; 16]); // size_of_data, flags, metadata_size, metadata_offset
+        buf.extend_from_slice(&num_sections.to_le_bytes());
+        buf.extend_from_slice(&(sym_off as u32).to_le_bytes());
+        buf.extend_from_slice(&num_syms.to_le_bytes());
+
+        // 65,535 empty dummy sections + section 65,536 (.text COMDAT) + section 65,537 (.xdata COMDAT)
+        buf.resize(shdr_off + 65_535 * 40, 0);
+        for (name, chars) in [
+            (b".text\0\0\0", IMAGE_SCN_CNT_CODE | IMAGE_SCN_LNK_COMDAT),
+            (b".xdata\0\0", IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_LNK_COMDAT),
+        ] {
+            let mut sh = [0u8; 40];
+            sh[0..8].copy_from_slice(name);
+            sh[36..40].copy_from_slice(&chars.to_le_bytes());
+            buf.extend_from_slice(&sh);
+        }
+
+        let mk_big_sym = |name: &[u8; 8], sec: i32, class: u8, aux_cnt: u8| {
+            let mut r = [0u8; 20];
+            r[0..8].copy_from_slice(name);
+            r[12..16].copy_from_slice(&sec.to_le_bytes());
+            r[18] = class;
+            r[19] = aux_cnt;
+            r
+        };
+        let mk_big_aux = |linked_sec: u32, selection: u8| {
+            let mut a = [0u8; 20];
+            a[12..14].copy_from_slice(&(linked_sec as u16).to_le_bytes());
+            a[14] = selection;
+            a[16..18].copy_from_slice(&((linked_sec >> 16) as u16).to_le_bytes());
+            a
+        };
+
+        buf.extend_from_slice(&mk_big_sym(b".text\0\0\0", 65_536, IMAGE_SYM_CLASS_STATIC, 1));
+        buf.extend_from_slice(&mk_big_aux(0, IMAGE_COMDAT_SELECT_ANY));
+        buf.extend_from_slice(&mk_big_sym(b"bigkey\0\0", 65_536, IMAGE_SYM_CLASS_EXTERNAL, 0));
+        buf.extend_from_slice(&mk_big_sym(b".xdata\0\0", 65_537, IMAGE_SYM_CLASS_STATIC, 1));
+        buf.extend_from_slice(&mk_big_aux(65_536, IMAGE_COMDAT_SELECT_ASSOCIATIVE));
+        buf.extend_from_slice(&4u32.to_le_bytes());
+
+        let obj = reader::parse("bigassoc.obj", &buf).unwrap();
+        assert!(obj.is_bigobj);
+        let groups = all(&obj, 8);
+        let head = groups[65_535].as_ref().expect("head COMDAT at section 65536");
+        assert_eq!(head.key, b"bigkey");
+        assert_eq!(head.parent, None);
+        let assoc = groups[65_536].as_ref().expect("associative COMDAT at section 65537");
+        assert_eq!(assoc.parent, Some(65_535));
+        assert_eq!(assoc.key, b"bigkey");
     }
 }

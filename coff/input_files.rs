@@ -98,6 +98,7 @@ pub(crate) enum MemberMetadata<'a> {
     Parsed {
         drectves: Vec<&'a [u8]>,
         weaks: Vec<(&'a [u8], &'a [u8])>,
+        weak_nolibs: Vec<&'a [u8]>,
         defs: Vec<(u64, &'a [u8])>,
         refs: Vec<(u64, &'a [u8], bool)>,
     },
@@ -108,6 +109,7 @@ impl<'a> MemberMetadata<'a> {
         Self::Parsed {
             drectves: extract_drectves(object),
             weaks: object.weak_externals(),
+            weak_nolibs: object.weak_nolib_externals(),
             defs: defines_of_object(object).map(|n| (fast_hash_bytes(n), n)).collect(),
             refs: references_of_object(object)
                 .into_iter()
@@ -120,6 +122,13 @@ impl<'a> MemberMetadata<'a> {
         match self {
             Self::Cached(object) => (&object.drectves, &object.weaks),
             Self::Parsed { drectves, weaks, .. } => (drectves, weaks),
+        }
+    }
+
+    pub(crate) fn weak_nolibs(&self) -> &[&'a [u8]] {
+        match self {
+            Self::Cached(object) => &object.weak_nolibs,
+            Self::Parsed { weak_nolibs, .. } => weak_nolibs,
         }
     }
 

@@ -52,6 +52,7 @@ const _: () = assert!(size_of::<ImportHeader>() == 20 && align_of::<ImportHeader
 pub fn is_import_member(data: &[u8]) -> bool {
     data.len() >= size_of::<ImportHeader>()
         && data[2..4] == IMAGE_LIBRARY_MEMBER_SECTIONS.to_le_bytes()
+        && !(data[0..2] == [0, 0] && data[4..6] != [0, 0])
 }
 
 /// One import, as a member describes it.

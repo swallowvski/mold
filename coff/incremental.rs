@@ -45,7 +45,7 @@ fn delta_special_section(name: &[u8]) -> bool {
     .any(|prefix| name.starts_with(prefix))
 }
 
-fn delta_symbol_key<'a>(sym: &reader::Symbol<'a>) -> (&'a [u8], i16, u32, u16, u8) {
+fn delta_symbol_key<'a>(sym: &reader::Symbol<'a>) -> (&'a [u8], i32, u32, u16, u8) {
     (
         sym.name,
         sym.record.section_number.get(),
@@ -69,7 +69,7 @@ impl DeltaObjFingerprint {
             {
                 delta_symbol_key(sym).hash(&mut ext);
             } else if sym.record.storage_class == IMAGE_SYM_CLASS_STATIC
-                && let Ok(si) = usize::try_from(i32::from(sym.record.section_number.get()) - 1)
+                && let Some(si) = sym.record.section_number.get().checked_sub(1).and_then(|n| usize::try_from(n).ok())
                 && cached.object.sections.get(si).is_some_and(|sec| sec.contents.is_empty())
             {
                 // Static definitions can give an otherwise empty section a slot.
@@ -317,7 +317,7 @@ impl CachedPeLayout {
     fn target(
         &self,
         oi: usize,
-        object: &CachedObject,
+        _object: &CachedObject,
         sym: &reader::Symbol<'_>,
     ) -> Option<relocate::Target> {
         if reader::is_defined(sym) {
@@ -331,9 +331,10 @@ impl CachedPeLayout {
                 let offset = u32::try_from(slot.base).ok()?.checked_add(offset)?;
                 return Some(relocate::Target { section: slot.section, offset });
             }
-            if sym.record.storage_class != IMAGE_SYM_CLASS_EXTERNAL
-                && !object.comdats.get(si)?.as_ref().is_some_and(|g| g.is_external)
-            {
+            if sym.record.storage_class != IMAGE_SYM_CLASS_EXTERNAL {
+                // Static/section symbols inside discarded or ICF-folded COMDATs
+                // need full-link COMDAT winner/associative resolution rather
+                // than falling back to the global symbol map by name.
                 return None;
             }
         }

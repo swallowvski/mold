@@ -56,6 +56,12 @@ pub(crate) fn parse_export_spec(text: &str, from_def: bool) -> Result<ExportSpec
         None => (head, None),
     };
     fn split_ordinal<'p>(part: &'p str, text: &str) -> Result<(&'p str, Option<u32>), String> {
+        // MSVC C++ decorated names start with `?` and use `@` as part of their
+        // mangling grammar (`?foo@bar@@YAXXZ`); never split them as an inline
+        // ordinal. An explicit ordinal is written separately (`@N` or `,@N`).
+        if part.trim_start().starts_with('?') {
+            return Ok((part, None));
+        }
         match find_outside(part, '@') {
             Some(i) => {
                 let digits = part[i + 1..].trim();
@@ -281,12 +287,23 @@ fn is_def_keyword(word: &str) -> bool {
 /// the attributes.
 fn parse_def_entry(tokens: &[&str]) -> Result<ExportSpec, String> {
     let mut rest = tokens.iter();
-    let mut spec = parse_export_spec(rest.next().copied().unwrap_or_default(), true)?;
-    let mut expect_alias = false;
-    for token in rest {
+    let head = rest.next().copied().unwrap_or_default();
+    let (head_tok, mut expect_alias) = match head.strip_suffix('=') {
+        Some(prefix) if find_outside(prefix, '=').is_none() => (prefix, true),
+        _ => (head, false),
+    };
+    let mut spec = parse_export_spec(head_tok, true)?;
+    for &token in rest {
         if expect_alias {
             spec.internal = unquote(token).as_bytes().to_vec();
             expect_alias = false;
+            continue;
+        }
+        if let Some(alias) = token.strip_prefix('=')
+            && !alias.is_empty()
+            && spec.internal.is_empty()
+        {
+            spec.internal = unquote(alias).as_bytes().to_vec();
             continue;
         }
         let upper = token.to_ascii_uppercase();

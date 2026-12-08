@@ -54,6 +54,109 @@ le_integer!(U16, u16);
 le_integer!(U32, u32);
 le_integer!(U64, u64);
 le_integer!(I16, i16);
+le_integer!(I32, i32);
+
+/// UUID identifying a COFF BigObj (`ANON_OBJECT_HEADER_BIGOBJ`, `cl.exe /bigobj`
+/// and large Rust/LLVM COFF objects with >65,535 sections).
+pub const BIGOBJ_MAGIC: [u8; 16] = [
+    0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b, 0xaf, 0x20, 0xfa, 0xf6, 0x6a, 0xa4, 0xdc, 0xb8,
+];
+
+/// The 56-byte header of a COFF BigObj file (`ANON_OBJECT_HEADER_BIGOBJ`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AnonObjectHeaderBigObj {
+    pub sig1: U16,
+    pub sig2: U16,
+    pub version: U16,
+    pub machine: U16,
+    pub time_date_stamp: U32,
+    pub class_id: [u8; 16],
+    pub size_of_data: U32,
+    pub flags: U32,
+    pub metadata_size: U32,
+    pub metadata_offset: U32,
+    pub number_of_sections: U32,
+    pub pointer_to_symbol_table: U32,
+    pub number_of_symbols: U32,
+}
+
+// SAFETY: all fields are bytes or byte-backed integers.
+unsafe impl FileRecord for AnonObjectHeaderBigObj {}
+
+const _: () =
+    assert!(size_of::<AnonObjectHeaderBigObj>() == 56 && align_of::<AnonObjectHeaderBigObj>() == 1);
+
+/// True when `data` begins with a COFF BigObj (`ANON_OBJECT_HEADER_BIGOBJ`) header.
+#[inline]
+pub fn is_bigobj(data: &[u8]) -> bool {
+    data.len() >= size_of::<AnonObjectHeaderBigObj>()
+        && data[0..2] == [0, 0]
+        && data[2..4] == IMAGE_LIBRARY_MEMBER_SECTIONS.to_le_bytes()
+        && u16::from_le_bytes([data[4], data[5]]) >= 2
+        && data[12..28] == BIGOBJ_MAGIC
+}
+
+/// The 20-byte symbol table record used by COFF BigObj files.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SymbolRecordBigObj {
+    pub name: [u8; 8],
+    pub value: U32,
+    pub section_number: I32,
+    pub symbol_type: U16,
+    pub storage_class: u8,
+    pub number_of_aux_symbols: u8,
+}
+
+// SAFETY: all fields are bytes or byte-backed integers.
+unsafe impl FileRecord for SymbolRecordBigObj {}
+
+const _: () =
+    assert!(size_of::<SymbolRecordBigObj>() == 20 && align_of::<SymbolRecordBigObj>() == 1);
+
+/// Normalized symbol fields shared by standard COFF (`SymbolRecord`, 18 bytes)
+/// and COFF BigObj (`SymbolRecordBigObj`, 20 bytes).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ParsedSymbolRecord {
+    pub value: U32,
+    pub section_number: I32,
+    pub symbol_type: U16,
+    pub storage_class: u8,
+    pub number_of_aux_symbols: u8,
+}
+
+impl From<&SymbolRecord> for ParsedSymbolRecord {
+    #[inline]
+    fn from(r: &SymbolRecord) -> Self {
+        // In standard 16-bit COFF, 0xFF00..=0xFFFF are reserved special section
+        // numbers (notably 0xFFFF = -1 IMAGE_SYM_ABSOLUTE and 0xFFFE = -2
+        // IMAGE_SYM_DEBUG); 1..=0xFEFF (up to 65,279) are unsigned 1-based
+        // section numbers before switching to BigObj.
+        let raw = r.section_number.get() as u16;
+        let sec = if raw >= 0xff00 { i32::from(raw as i16) } else { i32::from(raw) };
+        Self {
+            value: r.value,
+            section_number: I32::new(sec),
+            symbol_type: r.symbol_type,
+            storage_class: r.storage_class,
+            number_of_aux_symbols: r.number_of_aux_symbols,
+        }
+    }
+}
+
+impl From<&SymbolRecordBigObj> for ParsedSymbolRecord {
+    #[inline]
+    fn from(r: &SymbolRecordBigObj) -> Self {
+        Self {
+            value: r.value,
+            section_number: r.section_number,
+            symbol_type: r.symbol_type,
+            storage_class: r.storage_class,
+            number_of_aux_symbols: r.number_of_aux_symbols,
+        }
+    }
+}
 
 /// The header of every COFF file: an object file's, and an image's.
 #[repr(C)]

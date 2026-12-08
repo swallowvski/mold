@@ -149,3 +149,112 @@ fn external_comdat_loser_whose_winner_folds_under_icf_resolves() {
         assert_eq!(run_image(&reference), Some(42));
     }
 }
+
+#[test]
+fn discarded_external_comdat_static_and_associative_symbols_resolve_precisely() {
+    let tools = tools().expect("COFF clang is required");
+    let work = work(&tools, "rel32").expect("assemble initial fixtures");
+
+    // Winner defines external COMDAT `shared_fn` at a non-zero offset (4 bytes
+    // into its `.text` section) and has TWO associative `.rdata$*` sections
+    // (`.rdata$a` holding 111, `.rdata$b` holding 40).
+    let winner_src = work.dir.join("winner.s");
+    let winner_obj = work.dir.join("winner.obj");
+    fs::write(
+        &winner_src,
+        r#"
+.section .text,"xr",discard,shared_fn
+.globl shared_fn
+    movl $2, %eax
+    ret
+.p2align 2
+shared_fn:
+    movl $2, %eax
+    ret
+
+.section .rdata$a,"dr",associative,shared_fn
+    .long 111
+
+.section .rdata$b,"dr",associative,shared_fn
+    .long 40
+"#,
+    )
+    .unwrap();
+
+    // Loser has `shared_fn` at offset 0 (different key offset from winner!) plus
+    // both associative `.rdata$a` and `.rdata$b`. A live caller in `loser.obj`
+    // references BOTH a static label inside loser's `.text` (which also collides
+    // in name with an unrelated external `local_label` in `decoy.obj`!) AND a
+    // static label inside loser's associative `.rdata$b`.
+    let loser_src = work.dir.join("loser.s");
+    let loser_obj = work.dir.join("loser.obj");
+    fs::write(
+        &loser_src,
+        r#"
+.section .text,"xr",discard,shared_fn
+.globl shared_fn
+shared_fn:
+local_label:
+    movl $99, %eax
+    ret
+
+.section .rdata$a,"dr",associative,shared_fn
+    .long 999
+
+.section .rdata$b,"dr",associative,shared_fn
+assoc_b_val:
+    .long 40
+
+.text
+.globl entry
+entry:
+    subq $40, %rsp
+    call local_label
+    addl assoc_b_val(%rip), %eax
+    addq $40, %rsp
+    ret
+"#,
+    )
+    .unwrap();
+
+    // Unrelated external symbol named `local_label` returning 77: loser's static
+    // `local_label` inside the discarded external COMDAT must resolve to the
+    // COMDAT winner's `.text` (returning 2), NEVER to this unrelated external!
+    let decoy_src = work.dir.join("decoy.s");
+    let decoy_obj = work.dir.join("decoy.obj");
+    fs::write(
+        &decoy_src,
+        r#"
+.text
+.globl local_label
+local_label:
+    movl $77, %eax
+    ret
+"#,
+    )
+    .unwrap();
+
+    for (src, obj) in [(&winner_src, &winner_obj), (&loser_src, &loser_obj), (&decoy_src, &decoy_obj)]
+    {
+        let out = Command::new(&tools.clang)
+            .args(["--target=x86_64-pc-windows-msvc", "-c"])
+            .arg(src)
+            .arg("-o")
+            .arg(obj)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let ours = work.dir.join("comdat_static_assoc.exe");
+    link_ours_optioned(
+        &work,
+        &ours,
+        &["/OPT:REF", "/OPT:NOICF"],
+        &[winner_obj.as_path(), loser_obj.as_path(), decoy_obj.as_path()],
+    );
+    if cfg!(windows) {
+        // 2 (from winner's `.text` base) + 40 (from winner's `.rdata$b`) = 42.
+        assert_eq!(run_image(&ours), Some(42));
+    }
+}
